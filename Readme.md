@@ -42,9 +42,9 @@ This project demonstrates the fundamentals of OS creation:
 - **Hierarchical RAM File System** - Multi-level directory structure
 - **Inode-based design** with UID and permissions
 - **Current Working Directory (CWD)** navigation
-- **Directory operations**: look, open, room (create directory)
-- **File operations**: touch, cat, read, edit, note, drop
-- **Path navigation**: absolute and relative paths
+- **Directory operations**: ls, cd, mkdir, pwd
+- **File operations**: touch, echo, cat, rm, edit (aliases: look/open/room/note/drop/read/type)
+- **Path navigation**: absolute and relative paths (`/`, `..`)
 - **Automatic home directory creation** for new users
 - **BTreeMap-based organization** for efficient lookup
 - **Statistics tracking**: file count and total size
@@ -52,9 +52,9 @@ This project demonstrates the fundamentals of OS creation:
 
 ### Interactive Shell
 - **Command interpreter** with multiple built-in commands
-- **File management commands**: touch, cat, rm, edit
-- **System information**: info, stats, whoami, neofetch, date
-- **Utility commands**: help, echo, clear, ls
+- **File management commands**: ls, cd, mkdir, pwd, touch, echo, cat, rm, edit
+- **System information**: stats, whoami, neofetch
+- **Utility commands**: help, clear
 - **AI Assistant**: `ia` command for interactive AI queries via local LLM
 - **Secure login system** with authentication
 
@@ -376,9 +376,9 @@ Features:
 • Hierarchical Structure:
   - Root directory "/" as entry point
   - Current Working Directory (CWD) navigation
-  - open(path) - Navigate to directory
-  - look() - List current directory contents
-  - room(name, uid) - Create new directory
+  - open(path) / cd - Navigate to directory
+  - look() / ls - List current directory contents
+  - room(name, uid) / mkdir - Create new directory
 
 • File Operations:
   - write_file(name, content, uid) - Create/overwrite with UID tracking
@@ -660,17 +660,18 @@ Configuration:
 • Control: Ignore Ctrl (for testing)
 • Command Buffer: 256 character capacity
 
-Shell Commands:
+Shell Commands (Linux-style, with legacy aliases):
 • help     - Show available commands
-• info     - Display system information
 • whoami   - Display current user
-• date     - Display current time from RTC
-• echo     - Print text to screen
-• ls       - List files in RAMFS
-• touch    - Create new file
-• cat      - Read file content
-• rm       - Delete file
-• edit     - Modify existing file
+• echo     - Print text or write to file
+• ls       - List files in RAMFS (alias: look)
+• cd       - Change directory (alias: open)
+• mkdir    - Create directory (alias: room)
+• pwd      - Show current path (alias: where)
+• touch    - Create empty file
+• cat      - Read file content (alias: read)
+• rm       - Delete file (alias: drop)
+• edit     - Interactive file editor (alias: type)
 • stats    - Show filesystem statistics
 • neofetch - Display system info (ASCII art)
 • clear    - Clear screen
@@ -917,21 +918,21 @@ UID: 0
 | whoami  | Display current authenticated user |
 | logout  | End current session |
 | useradd | Create new user (Admin only) |
-| userdel | Delete user (Admin only) |
 
 ### File Management
 
 | Command | Description | Usage |
 |---------|-------------|-------|
-| `look` | List directory contents | `look` |
-| `open` | Change directory | `open <directory>` |
-| `room` | Create directory | `room <name>` |
-| `where` | Show current path | `where` |
-| `note` | Create file with content | `note <filename> <content>` |
-| `read` | Read file content | `read <filename>` |
-| `drop` | Delete file/directory | `drop <filename>` |
-| `edit` | Modify file | `edit <filename> <new_content>` |
-| `type` | Interactive file editor | `type <filename>` |
+| `ls` | List directory contents (`look` alias) | `ls` |
+| `cd` | Change directory (`open` alias) | `cd <directory>` |
+| `mkdir` | Create directory (`room` alias) | `mkdir <name>` |
+| `pwd` | Show current path (`where` alias) | `pwd` |
+| `touch` | Create empty file | `touch <filename>` |
+| `echo` | Print text or write to file | `echo hello > file.txt` |
+| `cat` | Read file content (`read` alias) | `cat <filename>` |
+| `rm` | Delete file/directory (`drop` alias) | `rm <filename>` |
+| `edit` | Interactive file editor (`type` alias) | `edit <filename>` |
+| `note` | Create file with content (legacy) | `note <filename> <content>` |
 
 ### Navigation
 
@@ -963,7 +964,7 @@ UID: 0
 | `Esc` | Clear buffer + reset screen |
 | `ia` | Ask AI assistant (requires AI bridge) |
 
-### Editor Shortcuts (type command)
+### Editor Shortcuts (edit command)
 
 | Shortcut | Description |
 |----------|-------------|
@@ -998,48 +999,48 @@ Password: ********
 Welcome back, andre!
 
 Digital Sovereignty System
-File System: READY (Hierarchical RAMFS) | Try: look, open, room, where
+File System: READY (Hierarchical RAMFS) | Try: ls, cd, mkdir, pwd
 Task Scheduling: READY | Async/Await supported
 Authentication: ENABLED | Session active
 
 andre@jc-os:/$ help
-Commands: help, info, stats, echo, whoami, look, open, room, where, note, read, drop, type, useradd, userdel, date, neofetch, ia
-
-andre@jc-os:/$ date
-Time: 14:30:45 (UTC+2, Summer Time)
+Commands: help, info, whoami, clear, stats, neofetch, run, ia
+FS: ls, cd <dir>, mkdir <name>, pwd, touch <file>, echo <text> > <file>, cat <file>, rm <file>, edit <file>
 
 andre@jc-os:/$ ia what is JC-OS?
 [JC-AI]: JC-OS is a minimalist bare-metal operating system kernel written in Rust.
 
-andre@jc-os:/$ room home
+andre@jc-os:/$ mkdir home
 Directory 'home' created.
 
-andre@jc-os:/$ open home
+andre@jc-os:/$ cd home
 andre@jc-os:/home$
 
-andre@jc-os:/home$ room andre
+andre@jc-os:/home$ mkdir andre
 Directory 'andre' created.
 
-andre@jc-os:/home$ note welcome.txt "Welcome to JC-OS!"
+andre@jc-os:/home$ echo "Welcome to JC-OS!" > welcome.txt
 File 'welcome.txt' created.
 
-andre@jc-os:/home$ look
+andre@jc-os:/home$ ls
 andre/
 welcome.txt
 
-andre@jc-os:/home$ where
+andre@jc-os:/home$ pwd
 /home
 
-andre@jc-os:/home$ open andre
+andre@jc-os:/home$ cd andre
 andre@jc-os:/home/andre$
 
-andre@jc-os:/home/andre$ type test.txt
-[TYPE: test.txt] (Ctrl+S to save, Ctrl+Q to exit)
+andre@jc-os:/home/andre$ edit test.txt
+[EDIT: test.txt] (Ctrl+S to save, Ctrl+Q to exit)
 Hello from interactive editor!
 
-andre@jc-os:/home/andre$ useradd john secret123
-[AUTH] User 'john' created with UID 1000.
-[FS] Home directory /home/john created.
+andre@jc-os:/home/andre$ cat test.txt
+Hello from interactive editor!
+
+andre@jc-os:/home/andre$ rm test.txt
+File 'test.txt' removed.
 
 andre@jc-os:/home/andre$ stats
 --- SYSTEM STATS ---
@@ -1052,7 +1053,7 @@ andre@jc-os:/home/andre$ neofetch
 _/_/_/    FS   : Hierarchical RAMFS
            Time : 14:30:45
 
-andre@jc-os:/home/andre$ where
+andre@jc-os:/home/andre$ pwd
 /home/andre
 
 andre@jc-os:/home/andre$ logout

@@ -116,13 +116,13 @@ pub async fn interpret_command(command: &str) {
     match cmd {
         "help" => {
             println!("Commands: help, info, whoami, clear, stats, neofetch, run, ia");
-            println!("FS: look, open <dir>, room <name>, where, note <file> <text>, read <file>, drop <file>, type <file>");
+            println!("FS: ls, cd <dir>, mkdir <name>, pwd, touch <file>, echo <text> > <file>, cat <file>, rm <file>, edit <file>");
         },
 
-        "type" => {
+        "edit" | "type" => {
             let file_name = args.trim();
             if file_name.is_empty() {
-                println!("Usage: type <filename>");
+                println!("Usage: edit <filename>");
             } else {
                 let old_state = crate::vga_buffer::WRITER.lock().save_screen();
                 crate::vga_buffer::clear_screen();
@@ -134,7 +134,7 @@ pub async fn interpret_command(command: &str) {
                         crate::vga_buffer::Color::Black
                     ));
                     
-                    let header = format!(" TYPE : {}  (Ctrl+S to save, Ctrl+Q to exit)", file_name);
+                    let header = format!(" EDIT : {}  (Ctrl+S to save, Ctrl+Q to exit)", file_name);
                     writer.write_string_at(&header, 0, 0);
                     
                     writer.set_color_code(crate::vga_buffer::ColorCode::new(
@@ -219,12 +219,12 @@ pub async fn interpret_command(command: &str) {
             return; 
         },
 
-        "where" => {
+        "pwd" | "where" => {
             let fs = crate::fs::FS.lock();
             println!("/{}", fs.cwd.join("/"));
         },
 
-        "look" => {
+        "ls" | "look" => {
             let fs = crate::fs::FS.lock();
             let entries = fs.look();
             if entries.is_empty() {
@@ -239,19 +239,47 @@ pub async fn interpret_command(command: &str) {
             }
         },
 
-        "open" => {
+        "cd" | "open" => {
             if args.is_empty() {
-                println!("Usage: open <directory>");
+                println!("Usage: cd <directory>");
             } else if let Err(e) = crate::fs::FS.lock().open(args) {
                 println!("Error: {}", e);
             }
         },
 
-        "room" => {
+        "mkdir" | "room" => {
             if args.is_empty() {
-                println!("Usage: room <name>");
+                println!("Usage: mkdir <name>");
             } else if let Err(e) = crate::fs::FS.lock().room(args, current_uid) {
                 println!("Error: {}", e);
+            }
+        },
+
+        "touch" => {
+            let name = args.trim();
+            if name.is_empty() {
+                println!("Usage: touch <filename>");
+            } else if let Err(e) = crate::fs::FS.lock().write_file(name, "", current_uid) {
+                println!("Error: {}", e);
+            } else {
+                println!("File '{}' created.", name);
+            }
+        },
+
+        "echo" => {
+            // Supports: echo hello > file.txt  and  echo hello
+            if let Some((left, file_name)) = args.split_once('>') {
+                let content = left.trim();
+                let file_name = file_name.trim();
+                if file_name.is_empty() {
+                    println!("Usage: echo <text> > <filename>");
+                } else if let Err(e) = crate::fs::FS.lock().write_file(file_name, content, current_uid) {
+                    println!("Error: {}", e);
+                } else {
+                    println!("File '{}' created.", file_name);
+                }
+            } else {
+                println!("{}", args);
             }
         },
 
@@ -268,10 +296,10 @@ pub async fn interpret_command(command: &str) {
             }
         },
 
-        "drop" => {
+        "rm" | "drop" => {
             let filename = args.trim();
             if filename.is_empty() {
-                println!("Usage: drop <filename>");
+                println!("Usage: rm <filename>");
             } else {
                 let mut fs = crate::fs::FS.lock();
                 if fs.remove_file(filename) {
@@ -282,7 +310,7 @@ pub async fn interpret_command(command: &str) {
             }
         },
 
-        "read" => {
+        "cat" | "read" => {
             let filename = args.trim();
             if let Some(content) = crate::fs::FS.lock().read_file(filename) {
                 println!("{}", content);
