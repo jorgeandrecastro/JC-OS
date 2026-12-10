@@ -124,10 +124,10 @@ pub fn add_mouse_data(data: u8) {
     }
 }
 
-fn draw_cursor(x: i32, y: i32, _old_x: i32, _old_y: i32) {
-    // Utilisation de _ pour les variables inutilisées pour éviter les warnings
-    let _writer = vga_buffer::WRITER.lock();
-    
-    // Pour l'instant on ne fait rien pour tester si ça compile
-    // On pourra implémenter l'inversion de couleur ici !
+fn draw_cursor(x: i32, y: i32, old_x: i32, old_y: i32) {
+    let mut writer = vga_buffer::WRITER.lock();
+    if old_x != x || old_y != y {
+        writer.invert_cell(old_x as usize, old_y as usize);
+        writer.invert_cell(x as usize, y as usize);
+    }
 }

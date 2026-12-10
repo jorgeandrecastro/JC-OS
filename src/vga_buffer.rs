@@ -80,6 +80,17 @@ impl Writer {
         }
     }
 
+    pub fn invert_cell(&mut self, row: usize, col: usize) {
+        if row < BUFFER_HEIGHT && col < BUFFER_WIDTH {
+            let mut ch = self.buffer.chars[row][col].read();
+            let code = ch.color_code.0;
+            let fg = code & 0x0F;
+            let bg = (code >> 4) & 0x0F;
+            ch.color_code = ColorCode((fg << 4) | bg);
+            self.buffer.chars[row][col].write(ch);
+        }
+    }
+
     pub fn write_string(&mut self, s: &str) {
         for byte in s.bytes() {
             match byte {

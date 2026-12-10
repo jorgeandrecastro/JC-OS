@@ -1129,6 +1129,17 @@ Ensure RAMFS is initialized: check boot log for "[FS] RAM File System initialize
 ### Async tasks not running
 Verify executor is initialized and run() is called in main loop
 
+### Bootloader build fails: "Error loading target specification"
+`cargo bootimage` fails with `trailing comma at line 22` (bootloader 0.9.35) or `Field target-pointer-width ... is required` (0.9.33) on `nightly-2023-08-01`. Pin the bootloader to the version declared in `Cargo.toml`:
+```bash
+cargo update -p bootloader --precise 0.9.23
+cargo bootimage
+```
+The image is then created in `target/x86_64-jc-os/debug/bootimage-jc-os.bin` (debug build).
+
+### Page fault when typing `run` (Ring 3)
+`[EXCEPTION] PAGE FAULT ... PROTECTION_VIOLATION | USER_MODE | INSTRUCTION_FETCH` means a code page is not user-accessible. The `run` command (admin only) now unlocks 32 pages before and after the entry point (see `src/shell.rs`).
+
 ## � Bug Fixes & Critical Corrections
 
 ### Double Fault Prevention (v0.4.1)
@@ -1188,7 +1199,7 @@ Verify executor is initialized and run() is called in main loop
 **Issue**: User programs accessing unmapped kernel memory causing page faults
 
 **Solutions**:
-1. **Multi-Page Unlocking**: Unlock 10 pages around user code for .text and .rodata
+1. **Multi-Page Unlocking**: Unlock 64 pages (32 before and 32 after the entry point) for .text and .rodata. `sys_print`/`sys_exit` can be located *before* `user_test_program`; unlocking only the pages after it caused a `PROTECTION_VIOLATION | USER_MODE | INSTRUCTION_FETCH` page fault when running `run`.
 2. **Stack Protection**: Unlock full 16KB user stack (4-5 pages)
 3. **Bounds Checking**: Validate pages exist before attempting access
 4. **Return Status**: `force_user_access()` returns `bool` for success/failure
