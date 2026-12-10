@@ -18,6 +18,8 @@ JC-OS is a hobby bare-metal kernel: VGA shell, RAM filesystem, auth, RTC, PS/2 k
 - [Components (internals)](docs/components.md)
 - [Troubleshooting & bug fixes](docs/troubleshooting.md)
 - [Roadmap & security](docs/roadmap.md)
+- [Robotics/AI direction](docs/robotics-ai.md)
+- [Benchmark vs Linux](docs/benchmark.md)
 
 ## Quick start
 
