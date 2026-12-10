@@ -57,6 +57,8 @@
 | `Enter` | Execute command |
 | `Backspace` | Delete previous character |
 | `Esc` | Clear buffer + reset screen |
+| `Tab` | Auto-complete command/path |
+| `Up/Down` | Command history |
 | `ia` | Ask AI assistant (requires AI bridge) |
 | `mouse` | Show mouse position/buttons and drain click events |
 

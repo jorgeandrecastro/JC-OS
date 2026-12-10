@@ -21,11 +21,76 @@ fn print_prompt() {
     print!("{}@jc-os:{}$ ", username, path);
 }
 
+fn clear_input_shown(buf: &str) {
+    for _ in buf.chars() { vga_buffer::backspace(); }
+}
+
+fn replace_input(command_buffer: &mut String, new: String) {
+    clear_input_shown(command_buffer);
+    command_buffer.clear();
+    command_buffer.push_str(&new);
+    print!("{}", command_buffer);
+}
+
+fn complete_buffer(buf: &mut String, uid: u32) {
+    let cmds = ["help","whoami","clear","stats","neofetch","run","loadbin","ia","mouse","ls","cd","mkdir","pwd","touch","echo","cat","rm","edit","note","chmod","chown","useradd","userdel","logout"];
+    let parts: alloc::vec::Vec<&str> = buf.split_whitespace().collect();
+    if parts.len() <= 1 && !buf.ends_with(' ') {
+        let prefix = parts.get(0).copied().unwrap_or("");
+        let mut matches: alloc::vec::Vec<&str> = cmds.iter().copied().filter(|c| c.starts_with(prefix)).collect();
+        if matches.len() == 1 {
+            let new = format!("{} ", matches[0]);
+            replace_input(buf, new);
+        } else if matches.len() > 1 {
+            println!("");
+            for m in matches.drain(..) { print!("{}  ", m); }
+            println!("");
+            print_prompt();
+            print!("{}", buf);
+        }
+        return;
+    }
+    // path completion for last token
+    let last = parts.last().copied().unwrap_or("");
+    let (dir_path, prefix) = if let Some(pos) = last.rfind('/') {
+        (&last[..=pos], &last[pos+1..])
+    } else { ("", last) };
+    let list_path = if dir_path.is_empty() { "." } else { dir_path };
+    if let Ok(entries) = crate::fs::FS.lock().look_at(list_path, uid) {
+        let mut matches: alloc::vec::Vec<String> = entries.into_iter()
+            .filter(|(n,_)| n.starts_with(prefix))
+            .map(|(n,t)| if matches!(t, NodeType::Directory) { format!("{}/", n) } else { n })
+            .collect();
+        if matches.len() == 1 {
+            let mut new = String::new();
+            // rebuild command keeping previous tokens
+            let mut toks: alloc::vec::Vec<&str> = buf.split_whitespace().collect();
+            if toks.is_empty() { toks.push(""); }
+            let last_idx = toks.len()-1;
+            for (i,t) in toks.iter().enumerate() {
+                if i>0 { new.push(' '); }
+                if i == last_idx { new.push_str(dir_path); new.push_str(&matches[0]); }
+                else { new.push_str(t); }
+            }
+            replace_input(buf, new);
+        } else if matches.len() > 1 {
+            println!("");
+            for m in matches { print!("{}  ", m); }
+            println!("");
+            print_prompt();
+            print!("{}", buf);
+        }
+    }
+}
+
 pub async fn run_shell() {
     vga_buffer::clear_screen();
     println!(" JC-OS - BARE METAL KERNEL v0.4 - RUST EDITION ");
 
     let mut command_buffer = String::with_capacity(256);
+    let mut history: alloc::vec::Vec<String> = alloc::vec::Vec::new();
+    let mut hist_pos: usize = 0;
+    let mut saved_line = String::new();
 
     loop {
         let is_logged_in = crate::auth::AUTH.lock().current_user.is_some();
@@ -47,6 +112,7 @@ pub async fn run_shell() {
                 println!("\nWelcome back, {}!", user.trim());
                 while let Some(_) = KEY_QUEUE.pop() {}
                 command_buffer.clear();
+                history.clear(); hist_pos = 0;
                 print_prompt();
             } else {
                 println!("\n[ERROR] Invalid credentials.");
@@ -60,12 +126,20 @@ pub async fn run_shell() {
                     match ch {
                         '\n' | '\r' => {
                             println!("");
-                            interpret_command(&command_buffer).await; // AJOUT DU .AWAIT ICI
+                            let cmd = command_buffer.clone();
+                            if !cmd.trim().is_empty() { history.push(cmd.clone()); }
+                            hist_pos = history.len();
+                            saved_line.clear();
+                            interpret_command(&cmd).await; // AJOUT DU .AWAIT ICI
                             command_buffer.clear();
                             
                             if crate::auth::AUTH.lock().current_user.is_some() {
                                 print_prompt();
                             }
+                        }
+                        '\t' => {
+                            let uid = crate::auth::AUTH.lock().get_current_uid();
+                            complete_buffer(&mut command_buffer, uid);
                         }
                         '\u{8}' | '\u{7f}' => {
                             if !command_buffer.is_empty() {
@@ -86,6 +160,21 @@ pub async fn run_shell() {
                             if !command_buffer.is_empty() {
                                 command_buffer.pop();
                                 vga_buffer::backspace();
+                            }
+                        }
+                        KeyCode::ArrowUp => {
+                            if !history.is_empty() && hist_pos > 0 {
+                                if hist_pos == history.len() { saved_line = command_buffer.clone(); }
+                                hist_pos -= 1;
+                                let new = history[hist_pos].clone();
+                                replace_input(&mut command_buffer, new);
+                            }
+                        }
+                        KeyCode::ArrowDown => {
+                            if hist_pos < history.len() {
+                                hist_pos += 1;
+                                let new = if hist_pos == history.len() { saved_line.clone() } else { history[hist_pos].clone() };
+                                replace_input(&mut command_buffer, new);
                             }
                         }
                         KeyCode::Escape => {
@@ -380,6 +469,7 @@ pub async fn interpret_command(command: &str) {
                             println!("--- Jumping to Ring 3 ---");
                             let stack_top = stack_start.as_u64() + 16384;
                             unsafe { crate::syscalls::jump_to_user(code_addr.as_u64(), stack_top); }
+                            println!("[USER] exit code: {}", crate::syscalls::last_exit_code());
                         } else {
                             println!("[ERROR] Failed to unlock stack pages");
                         }
@@ -400,13 +490,13 @@ pub async fn interpret_command(command: &str) {
                         b'H',b'e',b'l',b'l',b'o',b' ',b'f',b'r',b'o',b'm',b' ',b'f',b'l',b'a',b't',b' ',b'u',b's',b'e',b'r',b'l',b'a',b'n',b'd',b'!',b'\n',
                     ];
                     match crate::syscalls::exec_flat_binary(DEMO, uid) {
-                        Ok(()) => {}
+                        Ok(()) => println!("[USER] exit code: {}", crate::syscalls::last_exit_code()),
                         Err(e) => println!("[RUN ERROR] {}", e),
                     }
                 } else {
                     // Execute binary from FS (flat or ELF64)
                     match crate::syscalls::exec_from_path(arg, uid) {
-                        Ok(()) => {}
+                        Ok(()) => println!("[USER] exit code: {}", crate::syscalls::last_exit_code()),
                         Err(e) => println!("[RUN ERROR] {}", e),
                     }
                 }

@@ -135,6 +135,17 @@ impl RamFileSystem {
             .collect())
     }
 
+    pub fn look_at(&self, path: &str, uid: u32) -> Result<Vec<(String, NodeType)>, &'static str> {
+        let parts = self.normalize_path(path)?;
+        self.check_traverse(&parts, uid)?;
+        let dir = self.dir_for(&parts)?;
+        if !Self::can_read(&dir.inode, uid) { return Err("Permission denied"); }
+        Ok(dir.entries.iter().map(|(name,node)| {
+            let t = match node { FsNode::File(_) => NodeType::File, FsNode::Directory(_) => NodeType::Directory };
+            (name.clone(), t)
+        }).collect())
+    }
+
     fn split_parent_name(&self, path: &str) -> Result<(Vec<String>, String), &'static str> {
         let parts = self.normalize_path(path)?;
         let name = parts.last().ok_or("Invalid path")?.clone();
