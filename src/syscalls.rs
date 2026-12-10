@@ -160,23 +160,21 @@ pub unsafe fn jump_to_user(code_ptr: u64, stack_ptr: u64) {
 
     core::arch::asm!(
         r#"
-        .intel_syntax noprefix
         lea rax, [rip + 2f]
         mov [rip + {ret_rip}], rax
         mov [rip + {ret_rsp}], rsp
         cli
-        push {data_sel}     # SS
-        push {stack_ptr}    # RSP
-        pushfq              # RFLAGS
+        push {data_sel}
+        push {stack_ptr}
+        pushfq
         pop rax
-        or rax, 0x200       # IF=1 dans le contexte user
+        or rax, 0x200
         push rax
-        push {code_sel}     # CS
-        push {code_ptr}     # RIP
+        push {code_sel}
+        push {code_ptr}
         iretq
         2:
-        sti                 # réactive les interruptions côté kernel/shell
-        .att_syntax
+        sti
         "#,
         data_sel = in(reg) data_sel,
         stack_ptr = in(reg) stack_ptr,

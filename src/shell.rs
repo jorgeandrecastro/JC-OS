@@ -6,7 +6,6 @@ use crate::fs::NodeType;
 use alloc::format;
 use crate::serial_println;
 use x86_64::VirtAddr;
-use crate::USER_STACK;
 
 fn print_prompt() {
     let auth = crate::auth::AUTH.lock();
@@ -346,8 +345,10 @@ pub async fn interpret_command(command: &str) {
             unsafe {
                 // 2. On déverrouille le chemin P4 -> P1 pour l'adresse du code
                 // Déverrouiller 10 pages autour du code pour inclure .text et .rodata
-                for i in 0..10 {
-                    let page_addr = (code_addr.as_u64() / 4096) * 4096 + (i * 4096u64);
+                // sys_print/sys_exit et .rodata peuvent se trouver avant le point d'entrée
+                let first_page = (code_addr.as_u64() / 4096).saturating_sub(32) * 4096;
+                for i in 0..64u64 {
+                    let page_addr = first_page + (i * 4096u64);
                     if !crate::memory::force_user_access(offset, VirtAddr::new(page_addr)) {
                         println!("[WARN] Could not unlock code page {}", i);
                         // Don't fail completely, some pages might be unmapped

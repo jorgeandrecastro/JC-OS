@@ -887,13 +887,16 @@ cargo run
 cargo run --release
 
 # Create bootable image only
-cargo bootimage
-
+CARGO_UNSTABLE_JSON_TARGET_SPEC=true cargo bootimage
 # Run bootable image with QEMU
 qemu-system-x86_64 \
   -drive format=raw,file=target/x86_64-jc-os/release/bootimage-jc-os.bin \
   -serial stdio
 ```
+
+qemu-system-x86_64 \
+  -drive format=raw,file=target/x86_64-jc-os/debug/bootimage-jc-os.bin \
+  -serial stdio
 
 ## 🔐 Login Credentials
 

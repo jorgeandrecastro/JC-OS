@@ -1,7 +1,8 @@
 #![no_std]
 #![no_main]
 #![feature(abi_x86_interrupt)]
-#![feature(alloc_error_handler)] 
+#![feature(alloc_error_handler)]
+#![feature(raw_ref_op)] 
 
 extern crate alloc;
 use core::panic::PanicInfo;
@@ -45,7 +46,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
    
     syscalls::init_gs_base();
     interrupts::init_pic();
-    unsafe { crate::syscalls::init(); }
+    crate::syscalls::init();
 
    // 2. Memory & Heap
     let phys_mem_offset = VirtAddr::new(boot_info.physical_memory_offset);
