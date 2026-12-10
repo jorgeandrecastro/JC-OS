@@ -40,3 +40,11 @@ x86_64-jc-os.json
 ## Contributing
 
 Issues and pull requests are welcome.
+
+## Userland
+
+- `run` : lance le programme Ring 3 intégré (test syscall).
+- `run demo` : lance un binaire flat embarqué (write+exit).
+- `loadbin <name> <size>` + `tools/loadbin.py` : charge un binaire brut via serial, puis `run <name>`.
+
+Détails: [Getting started](docs/getting-started.md) · [Shell commands](docs/shell.md)

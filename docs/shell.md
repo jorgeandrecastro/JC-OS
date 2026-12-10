@@ -23,6 +23,8 @@
 | `rm` | Delete file/directory (`drop` alias) | `rm <filename>` |
 | `edit` | Interactive file editor (`type` alias) | `edit <filename>` |
 | `note` | Create file with content (legacy) | `note <filename> <content>` |
+| `loadbin` | Load raw binary from serial into current dir | `loadbin <name> <size_bytes>` |
+| `run` | Run Ring3 builtin/demo/FS binary (admin) | `run`, `run demo`, `run <file>` |
 
 ### Navigation
 
@@ -53,6 +55,7 @@
 | `Backspace` | Delete previous character |
 | `Esc` | Clear buffer + reset screen |
 | `ia` | Ask AI assistant (requires AI bridge) |
+| `mouse` | Show mouse position/buttons and drain click events |
 
 ### Editor Shortcuts (edit command)
 
@@ -94,8 +97,8 @@ Task Scheduling: READY | Async/Await supported
 Authentication: ENABLED | Session active
 
 andre@jc-os:/$ help
-Commands: help, info, whoami, clear, stats, neofetch, run, ia
-FS: ls, cd <dir>, mkdir <name>, pwd, touch <file>, echo <text> > <file>, cat <file>, rm <file>, edit <file>
+Commands: help, whoami, clear, stats, neofetch, run, loadbin, ia, mouse
+FS: ls, cd, mkdir, pwd, touch, echo > file, cat, rm, edit
 
 andre@jc-os:/$ ia what is JC-OS?
 [JC-AI]: JC-OS is a minimalist bare-metal operating system kernel written in Rust.
@@ -152,3 +155,14 @@ andre@jc-os:/home/andre$ logout
 Username: andre
 Password: ********
 ```
+
+## Load a binary (serial) and run it
+
+1. Boot QEMU with serial as TCP:
+```bash
+qemu-system-x86_64 -drive format=raw,file=target/x86_64-jc-os/debug/bootimage-jc-os.bin \
+  -serial tcp:127.0.0.1:4444,server,nowait
+```
+2. In JC-OS (admin): `loadbin hello 56`
+3. On host: `python3 tools/loadbin.py userland/hello.bin --port 4444`
+4. In JC-OS: `run hello` (or `run demo` without upload)

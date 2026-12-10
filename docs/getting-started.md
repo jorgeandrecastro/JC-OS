@@ -21,23 +21,20 @@ rustup component add llvm-tools-preview
 ### Compilation and Execution
 
 ```bash
-# Debug mode (fast, with asserts)
-cargo run
+# Build bootable image (pinned toolchain)
+rustup toolchain install nightly-2023-08-01 --component rust-src --component llvm-tools-preview
+cargo install bootimage --version 0.10.3 --locked
+cargo +nightly-2023-08-01 bootimage
 
-# Release mode (optimized, faster)
-cargo run --release
-
-# Create bootable image only
-CARGO_UNSTABLE_JSON_TARGET_SPEC=true cargo bootimage
-# Run bootable image with QEMU
-qemu-system-x86_64 \
-  -drive format=raw,file=target/x86_64-jc-os/release/bootimage-jc-os.bin \
-  -serial stdio
+# Run
+qemu-system-x86_64 -drive format=raw,file=target/x86_64-jc-os/debug/bootimage-jc-os.bin -serial stdio
 ```
 
-qemu-system-x86_64 \
-  -drive format=raw,file=target/x86_64-jc-os/debug/bootimage-jc-os.bin \
-  -serial stdio
+For binary upload over serial:
+```bash
+qemu-system-x86_64 -drive format=raw,file=target/x86_64-jc-os/debug/bootimage-jc-os.bin \
+  -serial tcp:127.0.0.1:4444,server,nowait
+```
 
 ## 🔐 Login Credentials
 

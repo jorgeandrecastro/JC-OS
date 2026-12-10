@@ -114,8 +114,8 @@ pub async fn interpret_command(command: &str) {
 
     match cmd {
         "help" => {
-            println!("Commands: help, info, whoami, clear, stats, neofetch, run, ia, mouse");
-            println!("FS: ls, cd <dir>, mkdir <name>, pwd, touch <file>, echo <text> > <file>, cat <file>, rm <file>, edit <file>");
+            println!("Commands: help, whoami, clear, stats, neofetch, run, loadbin, ia, mouse");
+            println!("FS: ls, cd, mkdir, pwd, touch, echo > file, cat, rm, edit");
         },
 
         "edit" | "type" => {
@@ -388,6 +388,31 @@ pub async fn interpret_command(command: &str) {
                     match crate::syscalls::exec_from_path(arg, uid) {
                         Ok(()) => {}
                         Err(e) => println!("[RUN ERROR] {}", e),
+                    }
+                }
+            }
+        },
+
+        "loadbin" => {
+            let mut p = args.split_whitespace();
+            let name = p.next().unwrap_or("");
+            let size_s = p.next().unwrap_or("");
+            if name.is_empty() || size_s.is_empty() {
+                println!("Usage: loadbin <name> <size_bytes>");
+                println!("Then host sends: BIN:<name>:<size>:\\n<raw bytes>");
+            } else {
+                let size: usize = size_s.parse().unwrap_or(0);
+                if size == 0 || size > 65536 {
+                    println!("Error: invalid size (1..65536)");
+                } else {
+                    println!("[LOADBIN] Ready. Send {} raw bytes on serial...", size);
+                    serial_println!("LOADBIN_READY:{}:{}", name, size);
+                    let mut data = alloc::vec::Vec::with_capacity(size);
+                    data.resize(size, 0u8);
+                    for i in 0..size { data[i] = crate::serial::read_byte(); }
+                    match crate::fs::FS.lock().write_file_bytes(name, &data, current_uid) {
+                        Ok(()) => println!("[LOADBIN] '{}' loaded ({} bytes).", name, size),
+                        Err(e) => println!("[LOADBIN] Error: {}", e),
                     }
                 }
             }

@@ -20,7 +20,7 @@
 - [ ] **Audit Logging** - Authentication logs, command history tracking
 - [ ] **Network Support** - Network card driver and basic networking
 - [ ] **GUI Subsystem** - Window manager and basic graphics rendering
-- [ ] **File Permissions** - Permission enforcement per UID/GID
+- [x] **File Permissions (basic)** - UID-based rwx enforcement in RAMFS (no groups/chmod yet)
 - [ ] **Signal Handling** - POSIX signal delivery to user programs
 
 

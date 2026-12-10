@@ -102,6 +102,10 @@ impl RamFileSystem {
     }
 
     pub fn write_file(&mut self, name: &str, content: &str, uid: u32) -> Result<(), &'static str> {
+        self.write_file_bytes(name, content.as_bytes(), uid)
+    }
+
+    pub fn write_file_bytes(&mut self, name: &str, content: &[u8], uid: u32) -> Result<(), &'static str> {
         let current_dir = self.get_current_dir_mut();
         let existing = current_dir.entries.get(name).map(|n| match n {
             FsNode::File(f) => Ok((f.inode.uid, f.inode.permissions)),
@@ -113,10 +117,9 @@ impl RamFileSystem {
             Some(Err(e)) => return Err(e),
             None => {
                 if !Self::can_write(&current_dir.inode, uid) { return Err("Permission denied"); }
-                let data = Vec::from(content.as_bytes());
                 current_dir.entries.insert(name.to_string(), FsNode::File(File {
                     inode: Inode { uid, permissions: 0o644, node_type: NodeType::File },
-                    data,
+                    data: content.to_vec(),
                 }));
                 return Ok(());
             }
@@ -124,10 +127,9 @@ impl RamFileSystem {
 
         let target = Inode { uid: owner, permissions: perms, node_type: NodeType::File };
         if !Self::can_write(&target, uid) { return Err("Permission denied"); }
-        let data = Vec::from(content.as_bytes());
         current_dir.entries.insert(name.to_string(), FsNode::File(File {
             inode: Inode { uid: owner, permissions: perms, node_type: NodeType::File },
-            data,
+            data: content.to_vec(),
         }));
         Ok(())
     }
