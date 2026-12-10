@@ -186,7 +186,10 @@ Notes: FS commands accept paths (`/home/andre/file`, `..`). `run <path>` also ac
 | 0 | exit | (code) | returns to kernel shell |
 | 1 | write | (fd, ptr, len) | fd 1/2 = console; file fd writes buffer (flushed on close) |
 | 2 | read | (fd, ptr, len) | reads opened file |
-| 3 | open | (path_ptr, path_len, flags) | flags: `1=WRITE 2=CREATE 4=TRUNC` |
+| 3 | open | (path_ptr, path_len, flags) | flags: `1=WRITE 2=CREATE 4=TRUNC` (0=read) |
 | 4 | close | (fd) | commits writable file to FS |
+| 5 | getcwd | (ptr, len) | writes current path, returns bytes written |
+| 6 | unlink | (path_ptr, len) | removes file |
+| 7 | mkdir | (path_ptr, len) | creates directory (path-aware) |
 
 Example: `run demo` (console) or load `userland/demo_file.bin` and `run demo_file.bin` (creates `hello.txt`).

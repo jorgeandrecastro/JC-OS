@@ -377,6 +377,38 @@ pub extern "C" fn syscall_handler(syscall_id: u64, arg1: u64, arg2: u64, arg3: u
             0
         }
 
+        // SYS_GETCWD(ptr,len) -> n
+        5 => {
+            let Some(buf) = user_slice_mut(arg1, arg2) else { return u64::MAX; };
+            let cwd = crate::fs::FS.lock().cwd_path();
+            let bytes = cwd.as_bytes();
+            let n = core::cmp::min(bytes.len(), buf.len());
+            buf[..n].copy_from_slice(&bytes[..n]);
+            n as u64
+        }
+
+        // SYS_UNLINK(path_ptr,len)
+        6 => {
+            let Some(bytes) = user_slice(arg1, arg2) else { return u64::MAX; };
+            let Ok(path) = core::str::from_utf8(bytes) else { return u64::MAX; };
+            let uid = unsafe { CURRENT_UID };
+            match crate::fs::FS.lock().remove_file(path, uid) {
+                Ok(()) => 0,
+                Err(_) => u64::MAX,
+            }
+        }
+
+        // SYS_MKDIR(path_ptr,len)
+        7 => {
+            let Some(bytes) = user_slice(arg1, arg2) else { return u64::MAX; };
+            let Ok(path) = core::str::from_utf8(bytes) else { return u64::MAX; };
+            let uid = unsafe { CURRENT_UID };
+            match crate::fs::FS.lock().room(path, uid) {
+                Ok(()) => 0,
+                Err(_) => u64::MAX,
+            }
+        }
+
         _ => u64::MAX,
     }
 }

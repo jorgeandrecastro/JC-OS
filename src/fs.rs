@@ -279,6 +279,10 @@ impl RamFileSystem {
         Ok(())
     }
 
+    pub fn cwd_path(&self) -> String {
+        if self.cwd.is_empty() { "/".to_string() } else { alloc::format!("/{}", self.cwd.join("/")) }
+    }
+
     pub fn get_stats(&self) -> (usize, usize) {
         fn traverse(dir: &Directory) -> (usize, usize) {
             let mut count = 0;
