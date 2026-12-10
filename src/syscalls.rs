@@ -129,6 +129,7 @@ struct FdEntry {
     data: Vec<u8>,
     pos: usize,
     kind: FdKind,
+    append: bool,
 }
 
 fn err(e: u64) -> u64 { (!e).wrapping_add(1) } // -e as u64
@@ -192,6 +193,11 @@ const O_READ: u64 = 0;
 const O_WRITE: u64 = 1;
 const O_CREATE: u64 = 2;
 const O_TRUNC: u64 = 4;
+const O_APPEND: u64 = 8;
+
+const SEEK_SET: u64 = 0;
+const SEEK_CUR: u64 = 1;
+const SEEK_END: u64 = 2;
 
 pub fn set_current_uid(uid: u32) { unsafe { CURRENT_UID = uid; } }
 pub fn reset_fds() { FD_TABLE.lock().clear(); }
@@ -214,15 +220,14 @@ fn do_exit(code: u64) -> ! {
     }
 }
 
-fn map_user_range(start: u64, size: u64) -> Result<(), &'static str> {
+fn map_user_range(start: u64, size: u64, writable: bool) -> Result<(), &'static str> {
     if size == 0 { return Ok(()); }
     let end = start.checked_add(size - 1).ok_or("Overflow")?;
     let first = start & !0xFFF;
     let last = end & !0xFFF;
     let mut addr = first;
     loop {
-        unsafe { crate::memory::map_user_page(VirtAddr::new(addr))?; }
-        // zero full page for clean user memory
+        unsafe { crate::memory::map_user_page_flags(VirtAddr::new(addr), writable)?; }
         unsafe { core::ptr::write_bytes(addr as *mut u8, 0, 4096); }
         if addr == last { break; }
         addr = addr.checked_add(4096).ok_or("Overflow")?;
@@ -235,12 +240,12 @@ pub fn exec_flat_binary(bytes: &[u8], uid: u32) -> Result<(), &'static str> {
     if bytes.is_empty() { return Err("Empty binary"); }
     if bytes.len() > USER_MAX_BYTES { return Err("Binary too large"); }
 
-    map_user_range(USER_CODE_BASE, bytes.len() as u64)?;
+    map_user_range(USER_CODE_BASE, bytes.len() as u64, true)?;
     unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), USER_CODE_BASE as *mut u8, bytes.len()); }
 
     for i in 0..USER_STACK_PAGES {
         let addr = VirtAddr::new(USER_STACK_TOP - (i + 1) * 4096);
-        unsafe { crate::memory::map_user_page(addr)?; }
+        unsafe { crate::memory::map_user_page_flags(addr, true)?; }
         unsafe { core::ptr::write_bytes(addr.as_mut_ptr::<u8>(), 0, 4096); }
     }
 
@@ -284,8 +289,10 @@ pub fn exec_elf_binary(bytes: &[u8], uid: u32) -> Result<(), &'static str> {
         }
         let src_end = p_offset.checked_add(p_filesz).ok_or("Overflow")?;
         if src_end > bytes.len() { return Err("Segment out of file"); }
+        let p_flags = rd_u32(bytes, off + 4).ok_or("Bad phdr")?;
+        let writable = (p_flags & 0x2) != 0; // PF_W
 
-        map_user_range(p_vaddr, p_memsz as u64)?;
+        map_user_range(p_vaddr, p_memsz as u64, writable)?;
         unsafe {
             core::ptr::copy_nonoverlapping(bytes.as_ptr().add(p_offset), p_vaddr as *mut u8, p_filesz);
             if p_memsz > p_filesz {
@@ -300,7 +307,7 @@ pub fn exec_elf_binary(bytes: &[u8], uid: u32) -> Result<(), &'static str> {
 
     for i in 0..USER_STACK_PAGES {
         let addr = VirtAddr::new(USER_STACK_TOP - (i + 1) * 4096);
-        unsafe { crate::memory::map_user_page(addr)?; }
+        unsafe { crate::memory::map_user_page_flags(addr, true)?; }
         unsafe { core::ptr::write_bytes(addr.as_mut_ptr::<u8>(), 0, 4096); }
     }
 
@@ -343,9 +350,11 @@ pub extern "C" fn syscall_handler(syscall_id: u64, arg1: u64, arg2: u64, arg3: u
             let mut t = FD_TABLE.lock();
             let Some(slot) = t.get_mut(fd as usize).and_then(|s| s.as_mut()) else { return err(EBADF); };
             if !matches!(slot.kind, FdKind::Write) { return err(EACCES); }
-            if slot.pos + bytes.len() > slot.data.len() { slot.data.resize(slot.pos + bytes.len(), 0); }
-            slot.data[slot.pos..slot.pos + bytes.len()].copy_from_slice(bytes);
-            slot.pos += bytes.len();
+            if slot.append { slot.pos = slot.data.len(); }
+            let end = slot.pos.saturating_add(bytes.len());
+            if end > slot.data.len() { slot.data.resize(end, 0); }
+            slot.data[slot.pos..end].copy_from_slice(bytes);
+            slot.pos = end;
             bytes.len() as u64
         }
 
@@ -369,7 +378,7 @@ pub extern "C" fn syscall_handler(syscall_id: u64, arg1: u64, arg2: u64, arg3: u
             let Ok(path) = core::str::from_utf8(bytes) else { return err(EINVAL); };
             let flags = arg3;
             let uid = unsafe { CURRENT_UID };
-            let wants_write = flags & (O_WRITE|O_CREATE|O_TRUNC) != 0;
+            let wants_write = flags & (O_WRITE|O_CREATE|O_TRUNC|O_APPEND) != 0;
             if wants_write {
                 let initial = if flags & O_TRUNC != 0 { Vec::new() } else {
                     match crate::fs::FS.lock().read_file_bytes(path, uid) {
@@ -383,11 +392,12 @@ pub extern "C" fn syscall_handler(syscall_id: u64, arg1: u64, arg2: u64, arg3: u
                 } else if let Err(e) = crate::fs::FS.lock().read_file_bytes(path, uid) {
                     return map_fs_err(e);
                 }
-                let pos = initial.len();
-                push_fd(FdEntry { name: String::from(path), data: initial, pos, kind: FdKind::Write })
+                let append = flags & O_APPEND != 0;
+                let pos = if append { initial.len() } else { 0 };
+                push_fd(FdEntry { name: String::from(path), data: initial, pos, kind: FdKind::Write, append })
             } else {
                 match crate::fs::FS.lock().read_file_bytes(path, uid) {
-                    Ok(data) => push_fd(FdEntry { name: String::from(path), data, pos: 0, kind: FdKind::Read }),
+                    Ok(data) => push_fd(FdEntry { name: String::from(path), data, pos: 0, kind: FdKind::Read, append: false }),
                     Err(e) => map_fs_err(e),
                 }
             }
@@ -454,6 +464,29 @@ pub extern "C" fn syscall_handler(syscall_id: u64, arg1: u64, arg2: u64, arg3: u
                 }
                 Err(e) => map_fs_err(e),
             }
+        }
+
+        // SYS_LSEEK(fd, offset, whence) -> new_pos
+        9 => {
+            let fd = arg1 as usize;
+            let offset = arg2 as i64;
+            let whence = arg3;
+            let mut t = FD_TABLE.lock();
+            let Some(slot) = t.get_mut(fd).and_then(|s| s.as_mut()) else { return err(EBADF); };
+            let base: i64 = match whence {
+                SEEK_SET => 0,
+                SEEK_CUR => slot.pos as i64,
+                SEEK_END => slot.data.len() as i64,
+                _ => return err(EINVAL),
+            };
+            let Some(npos) = base.checked_add(offset) else { return err(EINVAL); };
+            if npos < 0 { return err(EINVAL); }
+            let npos = npos as usize;
+            if npos > slot.data.len() && matches!(slot.kind, FdKind::Write) {
+                slot.data.resize(npos, 0);
+            }
+            slot.pos = core::cmp::min(npos, slot.data.len());
+            slot.pos as u64
         }
 
         _ => err(ENOSYS),

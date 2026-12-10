@@ -23,18 +23,19 @@ pub unsafe fn init_global(physical_memory_offset: VirtAddr) {
     *PHYS_MEM_OFFSET.lock() = Some(physical_memory_offset);
 }
 
-/// Mappe une page user (PRESENT|WRITABLE|USER_ACCESSIBLE). Si déjà mappée, force les flags.
-pub unsafe fn map_user_page(addr: VirtAddr) -> Result<(), &'static str> {
+/// Mappe une page user. Si déjà mappée, force les flags demandés.
+pub unsafe fn map_user_page_flags(addr: VirtAddr, writable: bool) -> Result<(), &'static str> {
     let mut mapper_lock = MAPPER.lock();
     let mapper = mapper_lock.as_mut().ok_or("Mapper not initialized")?;
     let mut fa_lock = FRAME_ALLOCATOR.lock();
     let frame_allocator = fa_lock.as_mut().ok_or("Frame allocator not initialized")?;
     let page: Page<Size4KiB> = Page::containing_address(addr);
-    let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
+    let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+    if writable { flags |= PageTableFlags::WRITABLE; }
 
     if mapper.translate_page(page).is_ok() {
         let phys_off = PHYS_MEM_OFFSET.lock().ok_or("No phys offset")?;
-        let _ = force_user_access(phys_off, addr);
+        let _ = force_user_access_flags(phys_off, addr, writable);
         return Ok(());
     }
 
@@ -43,12 +44,16 @@ pub unsafe fn map_user_page(addr: VirtAddr) -> Result<(), &'static str> {
         Ok(flush) => { flush.flush(); Ok(()) }
         Err(MapToError::PageAlreadyMapped(_)) => {
             let phys_off = PHYS_MEM_OFFSET.lock().ok_or("No phys offset")?;
-            let _ = force_user_access(phys_off, addr);
+            let _ = force_user_access_flags(phys_off, addr, writable);
             Ok(())
         }
         Err(MapToError::FrameAllocationFailed) => Err("Frame allocation failed"),
         Err(MapToError::ParentEntryHugePage) => Err("Huge page in path"),
     }
+}
+
+pub unsafe fn map_user_page(addr: VirtAddr) -> Result<(), &'static str> {
+    map_user_page_flags(addr, true)
 }
 
 /// Récupère la table de niveau 4 active.
@@ -62,34 +67,25 @@ unsafe fn active_level_4_table(physical_memory_offset: VirtAddr) -> &'static mut
 }
 
 /// Force l'accès User Mode en parcourant toute la hiérarchie (P4 -> P1).
-/// Retourne true si toute la hiérarchie a pu être déverrouillée, false sinon.
-pub unsafe fn force_user_access(physical_memory_offset: VirtAddr, addr: VirtAddr) -> bool {
+pub unsafe fn force_user_access_flags(physical_memory_offset: VirtAddr, addr: VirtAddr, writable: bool) -> bool {
     let mut table = active_level_4_table(physical_memory_offset);
 
-    let indexes = [
-        addr.p4_index(),
-        addr.p3_index(),
-        addr.p2_index(),
-        addr.p1_index(),
-    ];
+    let indexes = [addr.p4_index(), addr.p3_index(), addr.p2_index(), addr.p1_index()];
 
     for (level, &index) in indexes.iter().enumerate() {
         let entry = &mut table[index];
-
-        // Vérifier que l'entrée est présente AVANT de modifier les flags
         if !entry.flags().contains(PageTableFlags::PRESENT) {
-            // L'entrée intermédiaire n'est pas présente - on ne peut pas continuer
-            // mais on log un Warning plutôt que de crasher
             serial_println!("[MEMORY] Warning: Page table entry at level {} not present for addr {:#x}", level, addr);
             return false;
         }
-
         let mut flags = entry.flags();
-        flags |= PageTableFlags::USER_ACCESSIBLE | PageTableFlags::WRITABLE;
+        flags |= PageTableFlags::USER_ACCESSIBLE;
+        // Keep upper levels writable for table walk; apply requested W on leaf.
+        if level < 3 || writable { flags |= PageTableFlags::WRITABLE; }
+        else { flags.remove(PageTableFlags::WRITABLE); }
         entry.set_flags(flags);
 
         if level < 3 {
-            // On doit accéder à la prochaine table
             match entry.frame() {
                 Ok(frame) => {
                     let next_table_virt = physical_memory_offset + frame.start_address().as_u64();
@@ -102,10 +98,13 @@ pub unsafe fn force_user_access(physical_memory_offset: VirtAddr, addr: VirtAddr
             }
         }
     }
-
     use x86_64::instructions::tlb;
     tlb::flush(addr);
     true
+}
+
+pub unsafe fn force_user_access(physical_memory_offset: VirtAddr, addr: VirtAddr) -> bool {
+    force_user_access_flags(physical_memory_offset, addr, true)
 }
 
 // --- ALLOCATEUR DE FRAMES ---
