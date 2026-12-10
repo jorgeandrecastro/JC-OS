@@ -1,133 +1,228 @@
 // src/drivers/mouse.rs
 // [Copyright 2026 Andre - Apache 2.0]
 
-use x86_64::instructions::port::Port;
-use spin::Mutex;
-use lazy_static::lazy_static;
 use crate::vga_buffer;
+use spin::Mutex;
+use x86_64::instructions::{interrupts, port::Port};
 
-lazy_static! {
-    static ref MOUSE_STATE: Mutex<MouseState> = Mutex::new(MouseState::new());
+const DATA_PORT: u16 = 0x60;
+const CMD_PORT: u16 = 0x64;
+
+const SCREEN_W: i32 = 80;
+const SCREEN_H: i32 = 25;
+
+/// Nombre d'unités souris pour déplacer le curseur d'une cellule.
+/// Les cellules VGA sont ~2x plus hautes que larges, d'où Y_DIV > X_DIV.
+const X_DIV: i32 = 4;
+const Y_DIV: i32 = 8;
+
+const ACK: u8 = 0xFA;
+const RESEND: u8 = 0xFE;
+const SPIN_LIMIT: u32 = 100_000;
+
+/// État des boutons de la souris.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct Buttons {
+    pub left: bool,
+    pub right: bool,
+    pub middle: bool,
 }
 
 struct MouseState {
     phase: u8,
-    buffer: [u8; 3],
-    x: i32,
-    y: i32,
-    old_x: i32,
-    old_y: i32,
+    packet: [u8; 3],
+    /// Position en unités souris (sous-cellule) : évite de perdre les petits mouvements.
+    raw_x: i32,
+    raw_y: i32,
+    /// Cellule où le curseur est actuellement dessiné (None = pas dessiné).
+    drawn_at: Option<(usize, usize)>,
+    buttons: Buttons,
 }
+
+static MOUSE_STATE: Mutex<MouseState> = Mutex::new(MouseState::new());
 
 impl MouseState {
-    fn new() -> Self {
-        Self { 
-            phase: 0, 
-            buffer: [0; 3], 
-            x: 40, 
-            y: 12,
-            old_x: 40,
-            old_y: 12,
+    const fn new() -> Self {
+        Self {
+            phase: 0,
+            packet: [0; 3],
+            raw_x: (SCREEN_W / 2) * X_DIV,
+            raw_y: (SCREEN_H / 2) * Y_DIV,
+            drawn_at: None,
+            buttons: Buttons { left: false, right: false, middle: false },
         }
     }
-}
 
-pub fn init() {
-    unsafe {
-        let mut cmd_port: Port<u8> = Port::new(0x64);
-        let mut data_port: Port<u8> = Port::new(0x60);
-
-        // Activer le port auxiliaire
-        mouse_wait(1);
-        cmd_port.write(0xA8);
-
-        // Activer les interruptions (Command Byte)
-        mouse_wait(1);
-        cmd_port.write(0x20);
-        mouse_wait(0);
-        let status = data_port.read() | 2;
-        mouse_wait(1);
-        cmd_port.write(0x60);
-        mouse_wait(1);
-        data_port.write(status);
-
-        // Set Defaults
-        mouse_write(0xF6);
-        let _ = mouse_read();
-
-        // Enable Data Reporting
-        mouse_write(0xF4);
-        let _ = mouse_read();
+    fn cell(&self) -> (usize, usize) {
+        ((self.raw_x / X_DIV) as usize, (self.raw_y / Y_DIV) as usize)
     }
-}
 
-fn mouse_wait(typ: u8) {
-    let mut port: Port<u8> = Port::new(0x64);
-    unsafe {
-        if typ == 0 {
-            while (port.read() & 1) == 0 {}
-        } else {
-            while (port.read() & 2) != 0 {}
+    /// Décode un paquet complet de 3 octets.
+    fn handle_packet(&mut self) {
+        let flags = self.packet[0];
+
+        // Bits 6/7 : overflow X/Y -> paquet invalide, on l'ignore
+        if flags & 0xC0 != 0 {
+            return;
         }
+
+        // Valeurs sur 9 bits : le bit de signe est dans le byte de flags
+        let dx = self.packet[1] as i32 - if flags & 0x10 != 0 { 256 } else { 0 };
+        let dy = self.packet[2] as i32 - if flags & 0x20 != 0 { 256 } else { 0 };
+
+        self.buttons = Buttons {
+            left: flags & 0x01 != 0,
+            right: flags & 0x02 != 0,
+            middle: flags & 0x04 != 0,
+        };
+
+        // L'axe Y de la souris est inversé par rapport à l'écran
+        self.raw_x = (self.raw_x + dx).clamp(0, SCREEN_W * X_DIV - 1);
+        self.raw_y = (self.raw_y - dy).clamp(0, SCREEN_H * Y_DIV - 1);
+
+        self.render();
     }
-}
 
-fn mouse_write(data: u8) {
-    let mut cmd_port: Port<u8> = Port::new(0x64);
-    let mut data_port: Port<u8> = Port::new(0x60);
-    mouse_wait(1);
-    unsafe {
-        cmd_port.write(0xD4);
-        mouse_wait(1);
-        data_port.write(data);
-    }
-}
-
-fn mouse_read() -> u8 {
-    let mut data_port: Port<u8> = Port::new(0x60);
-    mouse_wait(0);
-    unsafe { data_port.read() }
-}
-
-pub fn add_mouse_data(data: u8) {
-    let mut state = MOUSE_STATE.lock();
-    
-    match state.phase {
-        0 => {
-            if (data & 0x08) != 0 {
-                state.buffer[0] = data;
-                state.phase = 1;
+    /// Redessine le curseur seulement si la cellule a changé.
+    /// L'état n'est modifié que si le dessin a réellement eu lieu.
+    fn render(&mut self) {
+        let (nx, ny) = self.cell();
+        if self.drawn_at == Some((nx, ny)) {
+            return;
+        }
+        if let Some(mut writer) = vga_buffer::WRITER.try_lock() {
+            if let Some((ox, oy)) = self.drawn_at {
+                writer.invert_cell(oy, ox); // efface l'ancien
             }
+            writer.invert_cell(ny, nx);
+            self.drawn_at = Some((nx, ny));
         }
-        1 => {
-            state.buffer[1] = data;
-            state.phase = 2;
-        }
-        2 => {
-            state.buffer[2] = data;
-            
-            // Correction de la syntaxe de décalage avec parenthèses explicites
-            let dx = state.buffer[1] as i32 - (((state.buffer[0] as i32) << 4) & 0x100);
-            let dy = state.buffer[2] as i32 - (((state.buffer[0] as i32) << 3) & 0x100);
-
-            state.old_x = state.x;
-            state.old_y = state.y;
-
-            state.x = (state.x + dx / 2).clamp(0, 79);
-            state.y = (state.y - dy / 2).clamp(0, 24);
-
-            draw_cursor(state.x, state.y, state.old_x, state.old_y);
-            
-            state.phase = 0;
-        }
-        _ => state.phase = 0,
+        // Lock indisponible : on réessaiera au prochain paquet, sans corrompre l'état
     }
 }
 
-fn draw_cursor(x: i32, y: i32, old_x: i32, old_y: i32) {
-    let mut writer = vga_buffer::WRITER.lock();
-    if old_x != x || old_y != y {
-        writer.invert_cell(old_x as usize, old_y as usize);
-        writer.invert_cell(x as usize, y as usize);
+// ---------------------------------------------------------------- Contrôleur PS/2
+
+/// Attend que le contrôleur soit prêt. `read = true` : attend des données à lire,
+/// `read = false` : attend que le buffer d'entrée soit vide. Retourne false au timeout.
+fn wait(read: bool) -> bool {
+    let mut status: Port<u8> = Port::new(CMD_PORT);
+    for _ in 0..SPIN_LIMIT {
+        let s = unsafe { status.read() };
+        let ready = if read { s & 0x01 != 0 } else { s & 0x02 == 0 };
+        if ready {
+            return true;
+        }
     }
+    false
+}
+
+fn controller_cmd(cmd: u8) -> bool {
+    if !wait(false) {
+        return false;
+    }
+    unsafe { Port::<u8>::new(CMD_PORT).write(cmd) };
+    true
+}
+
+fn read_data() -> Option<u8> {
+    wait(true).then(|| unsafe { Port::<u8>::new(DATA_PORT).read() })
+}
+
+fn write_data(data: u8) -> bool {
+    if !wait(false) {
+        return false;
+    }
+    unsafe { Port::<u8>::new(DATA_PORT).write(data) };
+    true
+}
+
+/// Envoie un octet à la souris et attend l'ACK (avec quelques tentatives).
+fn mouse_write(data: u8) -> bool {
+    for _ in 0..3 {
+        if !controller_cmd(0xD4) || !write_data(data) {
+            return false;
+        }
+        match read_data() {
+            Some(ACK) => return true,
+            Some(RESEND) => continue,
+            _ => return false,
+        }
+    }
+    false
+}
+
+#[derive(Debug)]
+pub enum MouseError {
+    Timeout,
+    NoAck,
+}
+
+pub fn init() -> Result<(), MouseError> {
+    // Vide le buffer de sortie pour éviter les octets parasites
+    let mut status: Port<u8> = Port::new(CMD_PORT);
+    for _ in 0..16 {
+        if unsafe { status.read() } & 0x01 == 0 {
+            break;
+        }
+        let _ = unsafe { Port::<u8>::new(DATA_PORT).read() };
+    }
+
+    // Active le port auxiliaire (souris)
+    if !controller_cmd(0xA8) {
+        return Err(MouseError::Timeout);
+    }
+
+    // Lit le Command Byte, active l'IRQ12 (bit 1) et le clock souris (bit 5 à 0)
+    if !controller_cmd(0x20) {
+        return Err(MouseError::Timeout);
+    }
+    let config = read_data().ok_or(MouseError::Timeout)?;
+    let config = (config | 0x02) & !0x20;
+    if !controller_cmd(0x60) || !write_data(config) {
+        return Err(MouseError::Timeout);
+    }
+
+    // Paramètres par défaut puis activation du streaming
+    if !mouse_write(0xF6) || !mouse_write(0xF4) {
+        return Err(MouseError::NoAck);
+    }
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------- API publique
+
+/// À appeler depuis le handler d'IRQ12 avec l'octet lu sur le port 0x60.
+pub fn add_mouse_data(data: u8) {
+    let mut s = MOUSE_STATE.lock();
+
+    match s.phase {
+        // Le bit 3 du premier octet est toujours à 1 : sert à se resynchroniser
+        0 if data & 0x08 != 0 => {
+            s.packet[0] = data;
+            s.phase = 1;
+        }
+        0 => {}
+        1 => {
+            s.packet[1] = data;
+            s.phase = 2;
+        }
+        _ => {
+            s.packet[2] = data;
+            s.phase = 0;
+            s.handle_packet();
+        }
+    }
+}
+
+/// Position actuelle du curseur en cellules (x, y).
+pub fn position() -> (usize, usize) {
+    // On coupe les interruptions pour éviter un deadlock avec l'IRQ12
+    interrupts::without_interrupts(|| MOUSE_STATE.lock().cell())
+}
+
+/// État actuel des boutons.
+pub fn buttons() -> Buttons {
+    interrupts::without_interrupts(|| MOUSE_STATE.lock().buttons)
 }

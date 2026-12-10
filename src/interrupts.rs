@@ -4,6 +4,7 @@ use lazy_static::lazy_static;
 use pic8259::ChainedPics;
 use spin;
 use crate::drivers::keyboard;
+use crate::drivers::mouse;
 use crate::serial_println;
 
 pub const PIC_1_OFFSET: u8 = 32;
@@ -17,6 +18,7 @@ pub static PICS: spin::Mutex<ChainedPics> =
 pub enum InterruptIndex {
     Timer    = PIC_1_OFFSET,
     Keyboard = PIC_1_OFFSET + 1,
+    Mouse    = PIC_1_OFFSET + 12,
 }
 
 impl InterruptIndex {
@@ -43,6 +45,7 @@ lazy_static! {
         // Interruptions (PIC)
         idt[InterruptIndex::Timer.as_usize()].set_handler_fn(timer_interrupt_handler);
         idt[InterruptIndex::Keyboard.as_usize()].set_handler_fn(keyboard_interrupt_handler);
+        idt[InterruptIndex::Mouse.as_usize()].set_handler_fn(mouse_interrupt_handler);
         
         idt
     };
@@ -57,11 +60,11 @@ pub fn init_pic() {
     unsafe {
         PICS.lock().initialize();
         
-        // Master: Active Timer (IRQ0) et Keyboard (IRQ1)
-        // Slave: Désactive tout pour l'instant
-        PICS.lock().write_masks(0xF8, 0xFF);
+        // Master: Timer (IRQ0) + Keyboard (IRQ1) + cascade (IRQ2)
+        // Slave: Mouse (IRQ12)
+        PICS.lock().write_masks(0xF8, 0xEF);
         
-        serial_println!("[PIC] Initialized - Timer and Keyboard enabled");
+        serial_println!("[PIC] Initialized - Timer, Keyboard and Mouse enabled");
     }
 }
 
@@ -122,15 +125,33 @@ extern "x86-interrupt" fn timer_interrupt_handler(_stack_frame: InterruptStackFr
 extern "x86-interrupt" fn keyboard_interrupt_handler(_stack_frame: InterruptStackFrame) {
     use x86_64::instructions::port::Port;
 
-    // Port 0x60 est le port de données du contrôleur PS/2
-    let mut port = Port::new(0x60);
-    let scancode: u8 = unsafe { port.read() };
-    
-    // On envoie le scancode au driver qui contient la machine à états (pc-keyboard)
-    keyboard::add_scancode(scancode);
+    let mut status_port = Port::new(0x64);
+    let mut data_port = Port::new(0x60);
 
-    // Notifier le PIC que l'interruption est terminée AVANT de sortir
+    let status: u8 = unsafe { status_port.read() };
+    if status & 0x01 != 0 && status & 0x20 == 0 {
+        let scancode: u8 = unsafe { data_port.read() };
+        keyboard::add_scancode(scancode);
+    }
+
     unsafe {
         PICS.lock().notify_end_of_interrupt(InterruptIndex::Keyboard.as_u8());
+    }
+}
+
+extern "x86-interrupt" fn mouse_interrupt_handler(_stack_frame: InterruptStackFrame) {
+    use x86_64::instructions::port::Port;
+
+    let mut status_port = Port::new(0x64);
+    let mut data_port = Port::new(0x60);
+
+    let status: u8 = unsafe { status_port.read() };
+    if status & 0x21 == 0x21 {
+        let data: u8 = unsafe { data_port.read() };
+        mouse::add_mouse_data(data);
+    }
+
+    unsafe {
+        PICS.lock().notify_end_of_interrupt(InterruptIndex::Mouse.as_u8());
     }
 }

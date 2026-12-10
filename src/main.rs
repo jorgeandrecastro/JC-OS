@@ -73,6 +73,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
 
     // 4. Drivers
     drivers::keyboard::init();
+    crate::drivers::mouse::init();
     x86_64::instructions::interrupts::enable();
 
     display_screen();
