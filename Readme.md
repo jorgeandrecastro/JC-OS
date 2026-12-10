@@ -1,11 +1,11 @@
-# JC-OS — Bare-Metal Operating System Kernel
+# JC-OS  Bare-Metal Operating System Kernel
 
 A minimalist x86_64 operating system kernel written in Rust (`no_std`), booted via `bootloader` 0.9.x.  
 **JC-OS v0.4 — Andre Edition** | License: Apache-2.0
 
 ## What it is
 
-JC-OS is a hobby bare-metal kernel: VGA shell, RAM filesystem, auth, RTC, PS/2 keyboard/mouse, async executor, and Ring 3 syscalls (`SYS_PRINT`/`SYS_EXIT`).
+JC-OS is a hobby bare-metal kernel: VGA shell, RAM filesystem, auth, RTC, PS/2 keyboard/mouse, async executor, and Ring 3 userland (syscalls + flat/ELF loader).
 
 ## Documentation
 
@@ -43,8 +43,10 @@ Issues and pull requests are welcome.
 
 ## Userland
 
-- `run` : lance le programme Ring 3 intégré (test syscall).
-- `run demo` : lance un binaire flat embarqué (write+exit).
-- `loadbin <name> <size>` + `tools/loadbin.py` : charge un binaire brut via serial, puis `run <name>`.
+- `run` : programme Ring 3 intégré (test).
+- `run demo` : binaire flat embarqué (console write + exit).
+- `run <path>` : exécute un binaire flat/ELF64 depuis le RAMFS.
+- `loadbin <name> <size>` + `tools/loadbin.py` : charge un binaire brut via serial.
 
-Détails: [Getting started](docs/getting-started.md) · [Shell commands](docs/shell.md)
+Syscalls: `exit`, `write`, `read`, `open`, `close` (voir [Shell/Userland](docs/shell.md)).  
+Exemple FS depuis userland: `loadbin demo_file.bin 152` puis `run demo_file.bin` puis `cat hello.txt`.

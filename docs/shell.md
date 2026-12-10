@@ -167,6 +167,15 @@ qemu-system-x86_64 -drive format=raw,file=target/x86_64-jc-os/debug/bootimage-jc
 3. On host: `python3 tools/loadbin.py userland/hello.bin --port 4444`
 4. In JC-OS: `run hello` (or `run demo` without upload)
 
+FS demo (open/write/close from Ring 3):
+```text
+loadbin demo_file.bin 152
+run demo_file.bin
+cat hello.txt
+```
+
+Notes: FS commands accept paths (`/home/andre/file`, `..`). `run <path>` also accepts a path.
+
 ## Userland syscalls (Ring 3)
 
 | RAX | Name | Args | Notes |

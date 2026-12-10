@@ -36,6 +36,8 @@ qemu-system-x86_64 -drive format=raw,file=target/x86_64-jc-os/debug/bootimage-jc
   -serial tcp:127.0.0.1:4444,server,nowait
 ```
 
+Then in JC-OS: `loadbin demo_file.bin 152`, host: `python3 tools/loadbin.py userland/demo_file.bin --port 4444`, JC-OS: `run demo_file.bin`.
+
 ## 🔐 Login Credentials
 
 By default, JC-OS v0.4 includes a secure login system:
