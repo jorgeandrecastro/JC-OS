@@ -166,3 +166,15 @@ qemu-system-x86_64 -drive format=raw,file=target/x86_64-jc-os/debug/bootimage-jc
 2. In JC-OS (admin): `loadbin hello 56`
 3. On host: `python3 tools/loadbin.py userland/hello.bin --port 4444`
 4. In JC-OS: `run hello` (or `run demo` without upload)
+
+## Userland syscalls (Ring 3)
+
+| RAX | Name | Args | Notes |
+|---|---|---|---|
+| 0 | exit | (code) | returns to kernel shell |
+| 1 | write | (fd, ptr, len) | fd 1/2 = console; file fd writes buffer (flushed on close) |
+| 2 | read | (fd, ptr, len) | reads opened file |
+| 3 | open | (path_ptr, path_len, flags) | flags: `1=WRITE 2=CREATE 4=TRUNC` |
+| 4 | close | (fd) | commits writable file to FS |
+
+Example: `run demo` (console) or load `userland/demo_file.bin` and `run demo_file.bin` (creates `hello.txt`).

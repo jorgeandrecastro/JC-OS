@@ -120,11 +120,15 @@ pub fn set_kernel_stack(stack_addr: u64) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum FdKind { Read, Write }
+
 #[derive(Clone)]
 struct FdEntry {
-    _name: String,
+    name: String,
     data: Vec<u8>,
     pos: usize,
+    kind: FdKind,
 }
 
 lazy_static::lazy_static! {
@@ -159,6 +163,12 @@ fn push_fd(entry: FdEntry) -> u64 {
     t.push(Some(entry));
     (t.len() - 1) as u64
 }
+
+const O_READ: u64 = 0;
+const O_WRITE: u64 = 1;
+const O_CREATE: u64 = 2;
+const O_TRUNC: u64 = 4;
+const E_BADFD: u64 = u64::MAX;
 
 pub fn set_current_uid(uid: u32) { unsafe { CURRENT_UID = uid; } }
 pub fn reset_fds() { FD_TABLE.lock().clear(); }
@@ -293,8 +303,9 @@ pub extern "C" fn syscall_handler(syscall_id: u64, arg1: u64, arg2: u64, arg3: u
 
         // SYS_WRITE(fd, ptr, len)  (fd 1/2 => console). Also legacy: (ptr,len).
         1 => {
-            let (ptr, len) = if arg1 == 1 || arg1 == 2 { (arg2, arg3) } else { (arg1, arg2) };
-            if let Some(bytes) = user_slice(ptr, len) {
+            let (fd, ptr, len) = if arg1 == 1 || arg1 == 2 { (arg1 as i64, arg2, arg3) } else { (-1, arg1, arg2) };
+            let Some(bytes) = user_slice(ptr, len) else { return u64::MAX; };
+            if fd == 1 || fd == 2 || fd == -1 {
                 if let Ok(s) = core::str::from_utf8(bytes) {
                     use crate::vga_buffer::WRITER;
                     WRITER.lock().write_string(s);
@@ -303,8 +314,15 @@ pub extern "C" fn syscall_handler(syscall_id: u64, arg1: u64, arg2: u64, arg3: u
                     let mut w = WRITER.lock();
                     for &b in bytes { w.write_byte(if (0x20..=0x7e).contains(&b) || b == b'\n' { b } else { b'.' }); }
                 }
+                return bytes.len() as u64;
             }
-            0
+            let mut t = FD_TABLE.lock();
+            let Some(slot) = t.get_mut(fd as usize).and_then(|s| s.as_mut()) else { return u64::MAX; };
+            if !matches!(slot.kind, FdKind::Write) { return u64::MAX; }
+            if slot.pos + bytes.len() > slot.data.len() { slot.data.resize(slot.pos + bytes.len(), 0); }
+            slot.data[slot.pos..slot.pos + bytes.len()].copy_from_slice(bytes);
+            slot.pos += bytes.len();
+            bytes.len() as u64
         }
 
         // SYS_READ(fd, ptr, len) -> n
@@ -313,6 +331,7 @@ pub extern "C" fn syscall_handler(syscall_id: u64, arg1: u64, arg2: u64, arg3: u
             let Some(buf) = user_slice_mut(arg2, arg3) else { return u64::MAX; };
             let mut t = FD_TABLE.lock();
             let Some(slot) = t.get_mut(fd).and_then(|s| s.as_mut()) else { return u64::MAX; };
+            if !matches!(slot.kind, FdKind::Read) { return u64::MAX; }
             let remaining = slot.data.len().saturating_sub(slot.pos);
             let n = core::cmp::min(remaining, buf.len());
             buf[..n].copy_from_slice(&slot.data[slot.pos..slot.pos + n]);
@@ -320,14 +339,29 @@ pub extern "C" fn syscall_handler(syscall_id: u64, arg1: u64, arg2: u64, arg3: u
             n as u64
         }
 
-        // SYS_OPEN(path_ptr, path_len) -> fd
+        // SYS_OPEN(path_ptr, path_len, flags) -> fd
         3 => {
             let Some(bytes) = user_slice(arg1, arg2) else { return u64::MAX; };
             let Ok(path) = core::str::from_utf8(bytes) else { return u64::MAX; };
+            let flags = arg3;
             let uid = unsafe { CURRENT_UID };
-            match crate::fs::FS.lock().read_file(path, uid) {
-                Ok(content) => push_fd(FdEntry { _name: String::from(path), data: content.into_bytes(), pos: 0 }),
-                Err(_) => u64::MAX,
+            let wants_write = flags & (O_WRITE|O_CREATE|O_TRUNC) != 0;
+            if wants_write {
+                let mut initial = if flags & O_TRUNC != 0 { Vec::new() } else {
+                    crate::fs::FS.lock().read_file_bytes(path, uid).unwrap_or_else(|_| Vec::new())
+                };
+                if flags & O_CREATE != 0 || flags & O_TRUNC != 0 {
+                    if crate::fs::FS.lock().write_file_bytes(path, &initial, uid).is_err() { return u64::MAX; }
+                } else if crate::fs::FS.lock().read_file_bytes(path, uid).is_err() {
+                    return u64::MAX;
+                }
+                let pos = initial.len(); // append by default
+                push_fd(FdEntry { name: String::from(path), data: initial, pos, kind: FdKind::Write })
+            } else {
+                match crate::fs::FS.lock().read_file_bytes(path, uid) {
+                    Ok(data) => push_fd(FdEntry { name: String::from(path), data, pos: 0, kind: FdKind::Read }),
+                    Err(_) => u64::MAX,
+                }
             }
         }
 
@@ -335,7 +369,12 @@ pub extern "C" fn syscall_handler(syscall_id: u64, arg1: u64, arg2: u64, arg3: u
         4 => {
             let fd = arg1 as usize;
             let mut t = FD_TABLE.lock();
-            if let Some(slot) = t.get_mut(fd) { *slot = None; 0 } else { u64::MAX }
+            let Some(slot) = t.get_mut(fd).and_then(|s| s.take()) else { return u64::MAX; };
+            if matches!(slot.kind, FdKind::Write) {
+                let uid = unsafe { CURRENT_UID };
+                let _ = crate::fs::FS.lock().write_file_bytes(&slot.name, &slot.data, uid);
+            }
+            0
         }
 
         _ => u64::MAX,
