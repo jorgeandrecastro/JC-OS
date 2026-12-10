@@ -118,20 +118,6 @@ impl RamFileSystem {
         curr
     }
 
-    /// CORRECTION : Navigation mutable compatible avec le Borrow Checker Rust
-    fn get_current_dir_mut(&mut self) -> &mut Directory {
-        let mut curr = &mut self.root;
-        for segment in self.cwd.iter() {
-            // Cette astuce de "re-binding" permet de descendre sans bloquer les mutables
-            let next = if let Some(FsNode::Directory(ref mut next_dir)) = curr.entries.get_mut(segment) {
-                next_dir as *mut Directory
-            } else {
-                curr as *mut Directory
-            };
-            unsafe { curr = &mut *next; }
-        }
-        curr
-    }
 
     pub fn look(&self, uid: u32) -> Result<Vec<(String, NodeType)>, &'static str> {
         let current_dir = self.get_current_dir();
@@ -155,6 +141,30 @@ impl RamFileSystem {
         let mut parent = parts;
         parent.pop();
         Ok((parent, name))
+    }
+
+    pub fn stat(&self, path: &str, uid: u32) -> Result<(u16, u32, u64, u8), &'static str> {
+        let parts = self.normalize_path(path)?;
+        if parts.is_empty() {
+            // root
+            let d = &self.root;
+            if !Self::can_read(&d.inode, uid) { return Err("Permission denied"); }
+            return Ok((d.inode.permissions, d.inode.uid, 0, 2));
+        }
+        let (parent_parts, name) = self.split_parent_name(path)?;
+        self.check_traverse(&parent_parts, uid)?;
+        let parent = self.dir_for(&parent_parts)?;
+        match parent.entries.get(&name) {
+            Some(FsNode::File(f)) => {
+                if !Self::can_read(&f.inode, uid) { return Err("Permission denied"); }
+                Ok((f.inode.permissions, f.inode.uid, f.data.len() as u64, 1))
+            }
+            Some(FsNode::Directory(d)) => {
+                if !Self::can_read(&d.inode, uid) { return Err("Permission denied"); }
+                Ok((d.inode.permissions, d.inode.uid, 0, 2))
+            }
+            None => Err("File not found"),
+        }
     }
 
     pub fn write_file(&mut self, name: &str, content: &str, uid: u32) -> Result<(), &'static str> {

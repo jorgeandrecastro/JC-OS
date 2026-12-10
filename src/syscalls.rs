@@ -131,6 +131,30 @@ struct FdEntry {
     kind: FdKind,
 }
 
+fn err(e: u64) -> u64 { (!e).wrapping_add(1) } // -e as u64
+const ENOENT: u64 = 2;
+const EACCES: u64 = 13;
+const EBADF: u64 = 9;
+const EINVAL: u64 = 22;
+const EISDIR: u64 = 21;
+const ENOTDIR: u64 = 20;
+const EFAULT: u64 = 14;
+const ENOSYS: u64 = 38;
+
+static mut LAST_EXIT_CODE: u64 = 0;
+pub fn last_exit_code() -> u64 { unsafe { LAST_EXIT_CODE } }
+
+fn map_fs_err(e: &str) -> u64 {
+    match e {
+        "Permission denied" => err(EACCES),
+        "File not found" | "Not found" => err(ENOENT),
+        "Is a directory" => err(EISDIR),
+        "Not a directory" => err(ENOTDIR),
+        "Invalid path" => err(EINVAL),
+        _ => err(EINVAL),
+    }
+}
+
 lazy_static::lazy_static! {
     static ref FD_TABLE: Mutex<Vec<Option<FdEntry>>> = Mutex::new(Vec::new());
 }
@@ -168,13 +192,13 @@ const O_READ: u64 = 0;
 const O_WRITE: u64 = 1;
 const O_CREATE: u64 = 2;
 const O_TRUNC: u64 = 4;
-const E_BADFD: u64 = u64::MAX;
 
 pub fn set_current_uid(uid: u32) { unsafe { CURRENT_UID = uid; } }
 pub fn reset_fds() { FD_TABLE.lock().clear(); }
 
-fn do_exit(_code: u64) -> ! {
+fn do_exit(code: u64) -> ! {
     unsafe {
+        LAST_EXIT_CODE = code;
         let rsp = KERNEL_RETURN_RSP;
         let rip = KERNEL_RETURN_RIP;
         if rsp == 0 || rip == 0 { loop { x86_64::instructions::hlt(); } }
@@ -301,10 +325,10 @@ pub extern "C" fn syscall_handler(syscall_id: u64, arg1: u64, arg2: u64, arg3: u
         // SYS_EXIT(code)
         0 => do_exit(arg1),
 
-        // SYS_WRITE(fd, ptr, len)  (fd 1/2 => console). Also legacy: (ptr,len).
+        // SYS_WRITE(fd, ptr, len)
         1 => {
             let (fd, ptr, len) = if arg1 == 1 || arg1 == 2 { (arg1 as i64, arg2, arg3) } else { (-1, arg1, arg2) };
-            let Some(bytes) = user_slice(ptr, len) else { return u64::MAX; };
+            let Some(bytes) = user_slice(ptr, len) else { return err(EFAULT); };
             if fd == 1 || fd == 2 || fd == -1 {
                 if let Ok(s) = core::str::from_utf8(bytes) {
                     use crate::vga_buffer::WRITER;
@@ -317,8 +341,8 @@ pub extern "C" fn syscall_handler(syscall_id: u64, arg1: u64, arg2: u64, arg3: u
                 return bytes.len() as u64;
             }
             let mut t = FD_TABLE.lock();
-            let Some(slot) = t.get_mut(fd as usize).and_then(|s| s.as_mut()) else { return u64::MAX; };
-            if !matches!(slot.kind, FdKind::Write) { return u64::MAX; }
+            let Some(slot) = t.get_mut(fd as usize).and_then(|s| s.as_mut()) else { return err(EBADF); };
+            if !matches!(slot.kind, FdKind::Write) { return err(EACCES); }
             if slot.pos + bytes.len() > slot.data.len() { slot.data.resize(slot.pos + bytes.len(), 0); }
             slot.data[slot.pos..slot.pos + bytes.len()].copy_from_slice(bytes);
             slot.pos += bytes.len();
@@ -328,10 +352,10 @@ pub extern "C" fn syscall_handler(syscall_id: u64, arg1: u64, arg2: u64, arg3: u
         // SYS_READ(fd, ptr, len) -> n
         2 => {
             let fd = arg1 as usize;
-            let Some(buf) = user_slice_mut(arg2, arg3) else { return u64::MAX; };
+            let Some(buf) = user_slice_mut(arg2, arg3) else { return err(EFAULT); };
             let mut t = FD_TABLE.lock();
-            let Some(slot) = t.get_mut(fd).and_then(|s| s.as_mut()) else { return u64::MAX; };
-            if !matches!(slot.kind, FdKind::Read) { return u64::MAX; }
+            let Some(slot) = t.get_mut(fd).and_then(|s| s.as_mut()) else { return err(EBADF); };
+            if !matches!(slot.kind, FdKind::Read) { return err(EACCES); }
             let remaining = slot.data.len().saturating_sub(slot.pos);
             let n = core::cmp::min(remaining, buf.len());
             buf[..n].copy_from_slice(&slot.data[slot.pos..slot.pos + n]);
@@ -341,26 +365,30 @@ pub extern "C" fn syscall_handler(syscall_id: u64, arg1: u64, arg2: u64, arg3: u
 
         // SYS_OPEN(path_ptr, path_len, flags) -> fd
         3 => {
-            let Some(bytes) = user_slice(arg1, arg2) else { return u64::MAX; };
-            let Ok(path) = core::str::from_utf8(bytes) else { return u64::MAX; };
+            let Some(bytes) = user_slice(arg1, arg2) else { return err(EFAULT); };
+            let Ok(path) = core::str::from_utf8(bytes) else { return err(EINVAL); };
             let flags = arg3;
             let uid = unsafe { CURRENT_UID };
             let wants_write = flags & (O_WRITE|O_CREATE|O_TRUNC) != 0;
             if wants_write {
-                let mut initial = if flags & O_TRUNC != 0 { Vec::new() } else {
-                    crate::fs::FS.lock().read_file_bytes(path, uid).unwrap_or_else(|_| Vec::new())
+                let initial = if flags & O_TRUNC != 0 { Vec::new() } else {
+                    match crate::fs::FS.lock().read_file_bytes(path, uid) {
+                        Ok(v) => v,
+                        Err("File not found") | Err("Not found") => Vec::new(),
+                        Err(e) => return map_fs_err(e),
+                    }
                 };
                 if flags & O_CREATE != 0 || flags & O_TRUNC != 0 {
-                    if crate::fs::FS.lock().write_file_bytes(path, &initial, uid).is_err() { return u64::MAX; }
-                } else if crate::fs::FS.lock().read_file_bytes(path, uid).is_err() {
-                    return u64::MAX;
+                    if let Err(e) = crate::fs::FS.lock().write_file_bytes(path, &initial, uid) { return map_fs_err(e); }
+                } else if let Err(e) = crate::fs::FS.lock().read_file_bytes(path, uid) {
+                    return map_fs_err(e);
                 }
-                let pos = initial.len(); // append by default
+                let pos = initial.len();
                 push_fd(FdEntry { name: String::from(path), data: initial, pos, kind: FdKind::Write })
             } else {
                 match crate::fs::FS.lock().read_file_bytes(path, uid) {
                     Ok(data) => push_fd(FdEntry { name: String::from(path), data, pos: 0, kind: FdKind::Read }),
-                    Err(_) => u64::MAX,
+                    Err(e) => map_fs_err(e),
                 }
             }
         }
@@ -369,17 +397,17 @@ pub extern "C" fn syscall_handler(syscall_id: u64, arg1: u64, arg2: u64, arg3: u
         4 => {
             let fd = arg1 as usize;
             let mut t = FD_TABLE.lock();
-            let Some(slot) = t.get_mut(fd).and_then(|s| s.take()) else { return u64::MAX; };
+            let Some(slot) = t.get_mut(fd).and_then(|s| s.take()) else { return err(EBADF); };
             if matches!(slot.kind, FdKind::Write) {
                 let uid = unsafe { CURRENT_UID };
-                let _ = crate::fs::FS.lock().write_file_bytes(&slot.name, &slot.data, uid);
+                if let Err(e) = crate::fs::FS.lock().write_file_bytes(&slot.name, &slot.data, uid) { return map_fs_err(e); }
             }
             0
         }
 
         // SYS_GETCWD(ptr,len) -> n
         5 => {
-            let Some(buf) = user_slice_mut(arg1, arg2) else { return u64::MAX; };
+            let Some(buf) = user_slice_mut(arg1, arg2) else { return err(EFAULT); };
             let cwd = crate::fs::FS.lock().cwd_path();
             let bytes = cwd.as_bytes();
             let n = core::cmp::min(bytes.len(), buf.len());
@@ -389,27 +417,46 @@ pub extern "C" fn syscall_handler(syscall_id: u64, arg1: u64, arg2: u64, arg3: u
 
         // SYS_UNLINK(path_ptr,len)
         6 => {
-            let Some(bytes) = user_slice(arg1, arg2) else { return u64::MAX; };
-            let Ok(path) = core::str::from_utf8(bytes) else { return u64::MAX; };
+            let Some(bytes) = user_slice(arg1, arg2) else { return err(EFAULT); };
+            let Ok(path) = core::str::from_utf8(bytes) else { return err(EINVAL); };
             let uid = unsafe { CURRENT_UID };
             match crate::fs::FS.lock().remove_file(path, uid) {
                 Ok(()) => 0,
-                Err(_) => u64::MAX,
+                Err(e) => map_fs_err(e),
             }
         }
 
         // SYS_MKDIR(path_ptr,len)
         7 => {
-            let Some(bytes) = user_slice(arg1, arg2) else { return u64::MAX; };
-            let Ok(path) = core::str::from_utf8(bytes) else { return u64::MAX; };
+            let Some(bytes) = user_slice(arg1, arg2) else { return err(EFAULT); };
+            let Ok(path) = core::str::from_utf8(bytes) else { return err(EINVAL); };
             let uid = unsafe { CURRENT_UID };
             match crate::fs::FS.lock().room(path, uid) {
                 Ok(()) => 0,
-                Err(_) => u64::MAX,
+                Err(e) => map_fs_err(e),
             }
         }
 
-        _ => u64::MAX,
+        // SYS_STAT(path_ptr,path_len,out_ptr,out_len) -> 0
+        // out: u16 mode, u16 kind(1=file,2=dir), u32 uid, u64 size
+        8 => {
+            let Some(path_b) = user_slice(arg1, arg2) else { return err(EFAULT); };
+            let Ok(path) = core::str::from_utf8(path_b) else { return err(EINVAL); };
+            let Some(out) = user_slice_mut(arg3, 16) else { return err(EFAULT); };
+            let uid = unsafe { CURRENT_UID };
+            match crate::fs::FS.lock().stat(path, uid) {
+                Ok((mode, owner, size, kind)) => {
+                    out[0..2].copy_from_slice(&mode.to_le_bytes());
+                    out[2..4].copy_from_slice(&(kind as u16).to_le_bytes());
+                    out[4..8].copy_from_slice(&owner.to_le_bytes());
+                    out[8..16].copy_from_slice(&size.to_le_bytes());
+                    0
+                }
+                Err(e) => map_fs_err(e),
+            }
+        }
+
+        _ => err(ENOSYS),
     }
 }
 
