@@ -318,15 +318,17 @@ pub async fn interpret_command(command: &str) {
                 println!("Error: File '{}' not found.", filename);
             }
         },
-"run" => {
-    let auth = crate::auth::AUTH.lock();
-    let is_admin = auth.current_user.as_ref()
-        .map(|u| u.role == crate::auth::Role::Admin)
-        .unwrap_or(false);
+        "run" => {
+            let is_admin = {
+                let auth = crate::auth::AUTH.lock();
+                auth.current_user.as_ref()
+                    .map(|u| u.role == crate::auth::Role::Admin)
+                    .unwrap_or(false)
+            };
 
-    if !is_admin {
-        println!("[PERMISSION DENIED] Admin only.");
-    } else {
+            if !is_admin {
+                println!("[PERMISSION DENIED] Admin only.");
+            } else {
         // 1. Récupération de l'offset mémoire (sauvegardé lors de l'init_global)
         let phys_offset = *crate::memory::PHYS_MEM_OFFSET.lock();
         

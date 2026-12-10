@@ -43,10 +43,11 @@ lazy_static! {
         // Index 2 : Kernel Data (0x10)
         let kernel_data_selector = gdt.add_entry(Descriptor::kernel_data_segment());
 
-        // Index 3 : User Code (0x18 -> 0x1B avec RPL 3)
-        let user_code_selector = gdt.add_entry(Descriptor::user_code_segment());
-        // Index 4 : User Data (0x20 -> 0x23 avec RPL 3)
+        // Ordre requis par SYSRET/SYSCALL:
+        // Index 3 : User Data (0x18 -> 0x1B avec RPL 3)
         let user_data_selector = gdt.add_entry(Descriptor::user_data_segment());
+        // Index 4 : User Code (0x20 -> 0x23 avec RPL 3)
+        let user_code_selector = gdt.add_entry(Descriptor::user_code_segment());
         
         // Index 5 & 6 : TSS (Le TSS prend DEUX slots en 64 bits !)
         let tss_selector = gdt.add_entry(Descriptor::tss_segment(&TSS));

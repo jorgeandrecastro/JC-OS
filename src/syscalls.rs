@@ -36,6 +36,9 @@ syscall_entry:
     sysretq                 # Retour vers le Ring 3
 "#);
 
+static mut KERNEL_RETURN_RSP: u64 = 0;
+static mut KERNEL_RETURN_RIP: u64 = 0;
+
 #[repr(C)]
 struct KernelData {
     kernel_stack: u64, // Offset 0x00
@@ -107,11 +110,26 @@ pub fn set_kernel_stack(stack_addr: u64) {
 }
 
 #[no_mangle]
-pub extern "C" fn syscall_handler(syscall_id: u64, arg1: u64, arg2: u64) {
+pub extern "C" fn syscall_handler(syscall_id: u64, arg1: u64, arg2: u64) -> u64 {
     match syscall_id {
         // --- SYS_EXIT ---
-        0 => { 
-            loop { x86_64::instructions::hlt(); }
+        0 => unsafe {
+            // Reprise du contexte shell (Ring 0) sauvegardé avant jump_to_user.
+            let rsp = KERNEL_RETURN_RSP;
+            let rip = KERNEL_RETURN_RIP;
+            if rsp == 0 || rip == 0 {
+                loop { x86_64::instructions::hlt(); }
+            }
+            // syscall_entry a fait swapgs + push rcx/r11 ; on restaure un état kernel cohérent.
+            core::arch::asm!(
+                "swapgs",
+                "mov rsp, {rsp}",
+                "sti",
+                "jmp {rip}",
+                rsp = in(reg) rsp,
+                rip = in(reg) rip,
+                options(noreturn)
+            );
         },
 
         // --- SYS_PRINT (VGA + SERIAL) ---
@@ -128,35 +146,46 @@ pub extern "C" fn syscall_handler(syscall_id: u64, arg1: u64, arg2: u64) {
                     writer.write_string("\n"); 
                 }
             }
+            0
         },
 
-        _ => {},
+        _ => 0,
     }
 }
 
-/// Saute littéralement dans l'espace utilisateur
-pub unsafe fn jump_to_user(code_ptr: u64, stack_ptr: u64) -> ! {
+/// Saute dans l'espace utilisateur et revient au shell quand SYS_EXIT est appelé.
+pub unsafe fn jump_to_user(code_ptr: u64, stack_ptr: u64) {
     let code_sel = (crate::gdt::get_user_code_selector().0 | 0x3) as u64;
     let data_sel = (crate::gdt::get_user_data_selector().0 | 0x3) as u64;
 
     core::arch::asm!(
-        ".intel_syntax noprefix",
-        "cli",              // Disable interrupts during switch
-        "push {data_sel}",  // SS
-        "push {stack_ptr}", // RSP
-        "pushf",            // RFLAGS
-        "pop rax",          // Get RFLAGS into RAX
-        "or rax, 0x200",    // Set IF bit (interrupts enabled)
-        "push rax",         // Push modified RFLAGS
-        "push {code_sel}",  // CS
-        "push {code_ptr}",  // RIP
-        "iretq",            // Pop all and jump to user mode
-        ".att_syntax",
+        r#"
+        .intel_syntax noprefix
+        lea rax, [rip + 2f]
+        mov [rip + {ret_rip}], rax
+        mov [rip + {ret_rsp}], rsp
+        cli
+        push {data_sel}     # SS
+        push {stack_ptr}    # RSP
+        pushfq              # RFLAGS
+        pop rax
+        or rax, 0x200       # IF=1 dans le contexte user
+        push rax
+        push {code_sel}     # CS
+        push {code_ptr}     # RIP
+        iretq
+        2:
+        sti                 # réactive les interruptions côté kernel/shell
+        .att_syntax
+        "#,
         data_sel = in(reg) data_sel,
         stack_ptr = in(reg) stack_ptr,
         code_sel = in(reg) code_sel,
         code_ptr = in(reg) code_ptr,
-        options(noreturn)
+        ret_rip = sym KERNEL_RETURN_RIP,
+        ret_rsp = sym KERNEL_RETURN_RSP,
+        out("rax") _,
+        clobber_abi("sysv64"),
     );
 }
 
