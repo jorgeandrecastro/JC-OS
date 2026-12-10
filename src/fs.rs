@@ -266,6 +266,21 @@ impl RamFileSystem {
         Ok(())
     }
 
+    pub fn rename_path(&mut self, old: &str, new: &str, uid: u32) -> Result<(), &'static str> {
+        let (old_parent_parts, old_name) = self.split_parent_name(old)?;
+        let (new_parent_parts, new_name) = self.split_parent_name(new)?;
+        self.check_traverse(&old_parent_parts, uid)?;
+        self.check_traverse(&new_parent_parts, uid)?;
+        // For simplicity require same parent (mv within dir)
+        if old_parent_parts != new_parent_parts { return Err("Cross-dir rename not supported"); }
+        let parent = self.dir_for_mut(&old_parent_parts)?;
+        if !Self::can_write(&parent.inode, uid) { return Err("Permission denied"); }
+        if parent.entries.contains_key(&new_name) { return Err("Name exists"); }
+        let node = parent.entries.remove(&old_name).ok_or("Not found")?;
+        parent.entries.insert(new_name, node);
+        Ok(())
+    }
+
     pub fn chmod(&mut self, path: &str, mode: u16, uid: u32) -> Result<(), &'static str> {
         let parts = self.normalize_path(path)?;
         let name = parts.last().ok_or("Invalid path")?.clone();

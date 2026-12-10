@@ -33,7 +33,7 @@ fn replace_input(command_buffer: &mut String, new: String) {
 }
 
 fn complete_buffer(buf: &mut String, uid: u32) {
-    let cmds = ["help","whoami","clear","stats","neofetch","run","loadbin","ia","mouse","ls","cd","mkdir","pwd","touch","echo","cat","rm","edit","note","chmod","chown","useradd","userdel","logout"];
+    let cmds = ["help","whoami","clear","stats","neofetch","run","loadbin","ia","mouse","ls","cd","mkdir","pwd","touch","echo","cat","rm","mv","edit","note","chmod","chown","useradd","userdel","logout","rt","control"];
     let parts: alloc::vec::Vec<&str> = buf.split_whitespace().collect();
     if parts.len() <= 1 && !buf.ends_with(' ') {
         let prefix = parts.get(0).copied().unwrap_or("");
@@ -204,7 +204,8 @@ pub async fn interpret_command(command: &str) {
     match cmd {
         "help" => {
             println!("Commands: help, whoami, clear, stats, neofetch, run, loadbin, ia, mouse");
-            println!("FS: ls, cd, mkdir, pwd, touch, echo > file, cat, rm, edit, chmod, chown");
+            println!("FS: ls, cd, mkdir, pwd, touch, echo > file, cat, rm, mv, edit, chmod, chown");
+            println!("RT/AI: stats, rt, control [ms|start|status|stop] [uart]");
             println!("Admin: useradd, userdel");
         },
 
@@ -605,6 +606,19 @@ pub async fn interpret_command(command: &str) {
             }
         },
 
+        "mv" => {
+            let mut p = args.split_whitespace();
+            let old = p.next().unwrap_or("");
+            let newn = p.next().unwrap_or("");
+            if old.is_empty() || newn.is_empty() { println!("Usage: mv <old> <new> (same dir)"); }
+            else {
+                match crate::fs::FS.lock().rename_path(old, newn, current_uid) {
+                    Ok(()) => println!("Renamed."),
+                    Err(e) => println!("Error: {}", e),
+                }
+            }
+        },
+
         "chown" => {
             let mut p = args.split_whitespace();
             let uid_s = p.next().unwrap_or("");
@@ -622,6 +636,56 @@ pub async fn interpret_command(command: &str) {
         "stats" => {
             let (file_count, total_bytes) = crate::fs::FS.lock().get_stats();
             println!("Items: {} | Usage: {} bytes", file_count, total_bytes);
+            crate::allocator::print_stats();
+            let hz = crate::interrupts::TIMER_HZ.load(core::sync::atomic::Ordering::Relaxed);
+            let tk = crate::interrupts::ticks();
+            let ms = crate::interrupts::uptime_ms();
+            println!("tick_hz: {}  ticks: {}  uptime: {} ms", hz, tk, ms);
+        },
+
+        "rt" => {
+            let hz = crate::interrupts::TIMER_HZ.load(core::sync::atomic::Ordering::Relaxed);
+            let tk = crate::interrupts::ticks();
+            let ms = crate::interrupts::uptime_ms();
+            let tsc = crate::drivers::tsc::hz();
+            let us = crate::drivers::tsc::micros();
+            println!("RT: hz={} ticks={} uptime_ms={}", hz, tk, ms);
+            println!("TSC: {} Hz ({} MHz) now={} us", tsc, tsc/1_000_000, us);
+            println!("UART: rx_buf={} overruns={}", crate::drivers::uart::buffered_len(), crate::drivers::uart::overruns());
+        },
+
+        "control" => {
+            let mut parts = args.split_whitespace();
+            let sub = parts.next().unwrap_or("1000");
+            match sub {
+                "start" => {
+                    let ms: u64 = parts.next().unwrap_or("1000").parse().unwrap_or(1000);
+                    let uart = parts.next().unwrap_or("") == "uart";
+                    if crate::robotics::start_background(ms, uart) {
+                        println!("[RT] background control started ({} ms){}", ms, if uart { " [uart]" } else { "" });
+                    } else {
+                        println!("[RT] already running (use: control status / control stop)");
+                    }
+                }
+                "stop" => { crate::robotics::stop_background(); println!("[RT] stop requested"); }
+                "status" => {
+                    let st = crate::robotics::snapshot();
+                    println!("running={} safe_stop={} heartbeat_age_ms={}", crate::robotics::is_running(), crate::robotics::is_safe_stop(), crate::robotics::heartbeat_age_ms());
+                    println!("ticks={} target_us={} overruns={}", st.ticks, st.target_us, st.overruns);
+                    println!("jitter_us min/avg/max = {}/{}/{}", st.min_jitter_us, st.avg_jitter_us, st.max_jitter_us);
+                    println!("loop_us   min/avg/max = {}/{}/{}", st.loop_us_min, st.loop_us_avg, st.loop_us_max);
+                }
+                _ => {
+                    let ms: u64 = sub.parse().unwrap_or(1000);
+                    let uart = parts.next().unwrap_or("") == "uart";
+                    println!("[RT] control loop demo: {} ms (sensor->tinyML->PID->act){}", ms, if uart { " [uart sensor]" } else { "" });
+                    let st = crate::robotics::run_control_demo_opts(ms, uart);
+                    println!("ticks={} target_us={} overruns={}", st.ticks, st.target_us, st.overruns);
+                    println!("jitter_us min/avg/max = {}/{}/{}", st.min_jitter_us, st.avg_jitter_us, st.max_jitter_us);
+                    println!("loop_us   min/avg/max = {}/{}/{}", st.loop_us_min, st.loop_us_avg, st.loop_us_max);
+                    println!("infer_ops={} (int8 fixed-point)", st.infer_ops);
+                }
+            }
         },
 
         "ia" => {

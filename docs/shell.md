@@ -25,7 +25,8 @@
 | `edit` | Interactive file editor (`type` alias) | `edit <filename>` |
 | `note` | Create file with content (legacy) | `note <filename> <content>` |
 | `loadbin` | Load binary from serial (`raw`/`hex`, ESC cancels) | `loadbin <name> <size> [raw\|hex]` |
-| `run` | Run Ring3 builtin/demo/FS binary (admin) | `run`, `run demo`, `run <path>` |
+| `run` | Run Ring3 builtin/demo/FS binary (admin) | `run`, `run demo`, `run <path> [args]` |
+| `mv` | Rename file/dir (same dir) | `mv <old> <new>` |
 | `chmod` | Change mode (octal) | `chmod 644 <path>` |
 | `chown` | Change owner UID (root) | `chown 1000 <path>` |
 
@@ -44,7 +45,7 @@
 | `info` | Display system info | JC-OS v0.4 - Andre Edition |
 | `whoami` | Display current user | andre |
 | `date` | Display current time (timezone adjusted) | Time: 14:30:45 |
-| `stats` | Show filesystem stats | Files: 3, Memory: 256 bytes |
+| `stats` | Show filesystem/heap/timing stats | Files, heap, tick_hz/uptime |
 | `neofetch` | ASCII system info | Art + system details |
 
 ### Utilities
@@ -61,6 +62,8 @@
 | `Up/Down` | Command history |
 | `ia` | Ask AI assistant (requires AI bridge) |
 | `mouse` | Show mouse position/buttons and drain click events |
+| `rt` | Show real-time tick info |
+| `control [ms\|start <ms>\|status\|stop] [uart]` | Deterministic control loop demo/task (sensor->tinyML->PID), optional COM1 sensor |
 
 ### Editor Shortcuts (edit command)
 
@@ -196,5 +199,9 @@ Notes: FS commands accept paths (`/home/andre/file`, `..`). `run <path>` also ac
 | 8 | stat | (path_ptr, path_len, out_ptr, 16) | out: u16 mode,u16 kind(1=file/2=dir),u32 uid,u64 size |
 | 9 | lseek | (fd, offset, whence) | whence: 0=SET 1=CUR 2=END |
 | 10 | getargs | (ptr, len) | copies program args string passed to `run <path> <args>` |
+| 11 | chdir | (path_ptr, len) | change process CWD |
+| 12 | rename | (ptr, len) | buffer format: `old\0new` (same dir) |
+| 13 | time | (ms_ptr, ticks_ptr) | écrit uptime ms / ticks (u64) si pointeurs non nuls |
+| 14 | yield | () | hint coopératif (hlt) |
 
 Example: `run demo` (console) or load `userland/demo_file.bin` and `run demo_file.bin` (creates `hello.txt`).

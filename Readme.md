@@ -3,6 +3,8 @@
 A minimalist x86_64 operating system kernel written in Rust (`no_std`), booted via `bootloader` 0.9.x.  
 **JC-OS v0.4 — Andre Edition** | License: Apache-2.0
 
+![Tiny Kernel](assets/tinykernel.png)
+
 ## What it is
 
 JC-OS is a hobby bare-metal kernel: VGA shell, RAM filesystem, auth, RTC, PS/2 keyboard/mouse, async executor, and Ring 3 userland (syscalls + flat/ELF loader).
@@ -50,3 +52,9 @@ Issues and pull requests are welcome.
 
 Syscalls: `exit`, `write`, `read`, `open`, `close` (voir [Shell/Userland](docs/shell.md)).  
 Exemple FS depuis userland: `loadbin demo_file.bin 152` puis `run demo_file.bin` puis `cat hello.txt`.
+
+## Direction (focus)
+
+JC-OS se recentre sur la niche où un tiny kernel peut battre Linux: **robotique + IA embarquée déterministe** (latence/jitter/boot/surface d'attaque). Voir [docs/robotics-ai.md](docs/robotics-ai.md).
+
+Démo intégrée: `rt` / `control [ms]` (tick 1kHz PIT, stats jitter, boucle sensor -> tinyML int8 -> PID).

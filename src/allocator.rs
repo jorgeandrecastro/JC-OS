@@ -42,3 +42,7 @@ pub fn init_heap(
 #[allow(dead_code)]
 pub fn heap_size() -> usize { HEAP_SIZE }
 pub fn heap_start() -> usize { HEAP_START }
+
+pub fn print_stats() {
+    crate::println!("Heap: start={:#x} size={} KiB", HEAP_START, HEAP_SIZE / 1024);
+}

@@ -26,6 +26,8 @@ pub mod task;
 pub mod executor;
 mod syscalls; // Nouveau : Gestion des interruptions logicielles
 mod user;     // Nouveau : Espace utilisateur (Ring 3)
+mod robotics; // Demo robotique/IA deterministe
+mod ipc;      // IPC lock-free capteur/commande
 
 // --- CONFIGURATION DE LA PILE UTILISATEUR ---
 entry_point!(kernel_main);
@@ -46,6 +48,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
    
     syscalls::init_gs_base();
     interrupts::init_pic();
+    crate::drivers::pit::init(1000); // 1kHz tick for robotics control loop
+    crate::interrupts::TIMER_HZ.store(1000, core::sync::atomic::Ordering::Relaxed);
     crate::syscalls::init();
 
    // 2. Memory & Heap
@@ -79,7 +83,9 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     } else {
         serial_println!("[MOUSE] PS/2 mouse initialized");
     }
+    crate::drivers::uart::init();
     x86_64::instructions::interrupts::enable();
+    crate::drivers::tsc::calibrate(50);
 
     display_screen();
 
@@ -88,6 +94,8 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
 
     // Tâche 1 : L'horloge (Ring 0) - Elle tournera toujours en fond
     executor.spawn(Task::new(clock_task())); 
+    // Tâche 2 : boucle de contrôle RT (robotique/IA) pilotée par commandes shell
+    executor.spawn(Task::new(crate::robotics::control_task()));
 
     // Tâche 2 : Le Shell (Ring 0)
     // C'est lui qui affichera le prompt et te permettra de taper "run"

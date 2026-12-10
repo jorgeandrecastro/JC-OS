@@ -182,6 +182,13 @@ fn user_slice_mut(ptr: u64, len: u64) -> Option<&'static mut [u8]> {
     Some(unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len) })
 }
 
+fn is_user_ptr(ptr: u64, len: u64) -> bool {
+    if len == 0 { return true; }
+    let Some(end) = ptr.checked_add(len - 1) else { return false; };
+    let user_end = USER_STACK_TOP;
+    ptr >= USER_BASE && end <= user_end
+}
+
 fn push_fd(entry: FdEntry) -> u64 {
     let mut t = FD_TABLE.lock();
     for (i, slot) in t.iter_mut().enumerate() {
@@ -245,8 +252,54 @@ fn map_user_range(start: u64, size: u64, writable: bool) -> Result<(), &'static 
     Ok(())
 }
 
+fn setup_user_stack(prog: &str, args: &str) -> u64 {
+    // Layout (top -> down): strings, padding, argv pointers, argc
+    let mut sp = USER_STACK_TOP;
+    let mut ptrs: [u64; 16] = [0; 16];
+    let mut argc: usize = 0;
+
+    let mut push_str = |s: &str, sp: &mut u64| -> u64 {
+        let bytes = s.as_bytes();
+        let n = bytes.len() + 1;
+        *sp -= n as u64;
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), *sp as *mut u8, bytes.len());
+            *((*sp as *mut u8).add(bytes.len())) = 0;
+        }
+        *sp
+    };
+
+    if !prog.is_empty() && argc < ptrs.len() { ptrs[argc] = push_str(prog, &mut sp); argc += 1; }
+    for tok in args.split_whitespace() {
+        if argc >= ptrs.len() { break; }
+        ptrs[argc] = push_str(tok, &mut sp);
+        argc += 1;
+    }
+
+    // align to 8, then 16 for ABI (rsp%16==8 at entry after call-like iret frame; we keep simple 16-align)
+    sp &= !0xF;
+    // argv NULL terminator
+    sp -= 8; unsafe { *(sp as *mut u64) = 0; }
+    for i in (0..argc).rev() {
+        sp -= 8; unsafe { *(sp as *mut u64) = ptrs[i]; }
+    }
+    let argv_ptr = sp;
+    // envp NULL
+    sp -= 8; unsafe { *(sp as *mut u64) = 0; }
+    // push argv, argc
+    sp -= 8; unsafe { *(sp as *mut u64) = argv_ptr; }
+    sp -= 8; unsafe { *(sp as *mut u64) = argc as u64; }
+    // ensure 16-byte alignment
+    if sp % 16 != 0 { sp -= 8; unsafe { *(sp as *mut u64) = 0; } }
+    sp
+}
+
 /// Charge un binaire flat en mémoire user et l'exécute en Ring 3.
 pub fn exec_flat_binary(bytes: &[u8], uid: u32) -> Result<(), &'static str> {
+    exec_flat_binary_with_args(bytes, uid, "", "")
+}
+
+pub fn exec_flat_binary_with_args(bytes: &[u8], uid: u32, prog: &str, args: &str) -> Result<(), &'static str> {
     if bytes.is_empty() { return Err("Empty binary"); }
     if bytes.len() > USER_MAX_BYTES { return Err("Binary too large"); }
 
@@ -261,7 +314,9 @@ pub fn exec_flat_binary(bytes: &[u8], uid: u32) -> Result<(), &'static str> {
 
     reset_fds();
     set_current_uid(uid);
-    unsafe { jump_to_user(USER_CODE_BASE, USER_STACK_TOP - 8); }
+    set_current_args(args);
+    let sp = setup_user_stack(prog, args);
+    unsafe { jump_to_user(USER_CODE_BASE, sp); }
     Ok(())
 }
 
@@ -323,17 +378,69 @@ pub fn exec_elf_binary(bytes: &[u8], uid: u32) -> Result<(), &'static str> {
 
     reset_fds();
     set_current_uid(uid);
-    unsafe { jump_to_user(entry, USER_STACK_TOP - 8); }
+    let sp = setup_user_stack("<elf>", "");
+    unsafe { jump_to_user(entry, sp); }
+    Ok(())
+}
+
+pub fn exec_elf_binary_with_args(bytes: &[u8], uid: u32, prog: &str, args: &str) -> Result<(), &'static str> {
+    // reuse loader by setting args after load; simplest: inline by calling exec_elf_binary then override stack not possible.
+    // so duplicate minimal: call exec_elf_binary core? easier: set args and call a specialized loader copy.
+    // pragmatic: set args and use existing loader but patch stack after mapping by jumping via wrapper below.
+    set_current_args(args);
+    if bytes.len() < 64 { return Err("ELF too small"); }
+    if &bytes[0..4] != b"\x7FELF" { return Err("Not an ELF"); }
+    if bytes[4] != 2 || bytes[5] != 1 { return Err("Not ELF64 LE"); }
+    if rd_u16(bytes, 16) != Some(2) { return Err("Not executable ELF"); }
+    if rd_u16(bytes, 18) != Some(0x3E) { return Err("Not x86_64 ELF"); }
+    let entry = rd_u64(bytes, 24).ok_or("Bad ELF")?;
+    let phoff = rd_u64(bytes, 32).ok_or("Bad ELF")? as usize;
+    let phentsize = rd_u16(bytes, 54).ok_or("Bad ELF")? as usize;
+    let phnum = rd_u16(bytes, 56).ok_or("Bad ELF")? as usize;
+    if phentsize < 56 || phnum == 0 { return Err("Bad ELF phdr"); }
+    let mut loaded = false;
+    for i in 0..phnum {
+        let off = phoff.checked_add(i.checked_mul(phentsize).ok_or("Overflow")?).ok_or("Overflow")?;
+        let p_type = rd_u32(bytes, off).ok_or("Bad phdr")?;
+        if p_type != 1 { continue; }
+        let p_offset = rd_u64(bytes, off + 8).ok_or("Bad phdr")? as usize;
+        let p_vaddr = rd_u64(bytes, off + 16).ok_or("Bad phdr")?;
+        let p_filesz = rd_u64(bytes, off + 32).ok_or("Bad phdr")? as usize;
+        let p_memsz = rd_u64(bytes, off + 40).ok_or("Bad phdr")? as usize;
+        if p_memsz == 0 { continue; }
+        if p_filesz > p_memsz { return Err("Bad segment sizes"); }
+        if p_vaddr < USER_BASE || p_vaddr.checked_add(p_memsz as u64).ok_or("Overflow")? > USER_DATA_BASE { return Err("Segment outside user range"); }
+        let src_end = p_offset.checked_add(p_filesz).ok_or("Overflow")?;
+        if src_end > bytes.len() { return Err("Segment out of file"); }
+        let p_flags = rd_u32(bytes, off + 4).ok_or("Bad phdr")?;
+        let writable = (p_flags & 0x2) != 0;
+        map_user_range(p_vaddr, p_memsz as u64, writable)?;
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr().add(p_offset), p_vaddr as *mut u8, p_filesz);
+            if p_memsz > p_filesz { core::ptr::write_bytes((p_vaddr as *mut u8).add(p_filesz), 0, p_memsz - p_filesz); }
+        }
+        loaded = true;
+    }
+    if !loaded { return Err("No PT_LOAD segment"); }
+    if entry < USER_BASE || entry >= USER_DATA_BASE { return Err("Bad entrypoint"); }
+    for i in 0..USER_STACK_PAGES {
+        let addr = VirtAddr::new(USER_STACK_TOP - (i + 1) * 4096);
+        unsafe { crate::memory::map_user_page_flags(addr, true)?; }
+        unsafe { core::ptr::write_bytes(addr.as_mut_ptr::<u8>(), 0, 4096); }
+    }
+    reset_fds();
+    set_current_uid(uid);
+    let sp = setup_user_stack(prog, args);
+    unsafe { jump_to_user(entry, sp); }
     Ok(())
 }
 
 pub fn exec_from_path_with_args(path: &str, args: &str, uid: u32) -> Result<(), &'static str> {
-    set_current_args(args);
     let bytes = crate::fs::FS.lock().read_file_bytes(path, uid)?;
     if bytes.starts_with(b"\x7FELF") {
-        exec_elf_binary(&bytes, uid)
+        exec_elf_binary_with_args(&bytes, uid, path, args)
     } else {
-        exec_flat_binary(&bytes, uid)
+        exec_flat_binary_with_args(&bytes, uid, path, args)
     }
 }
 
@@ -510,6 +617,43 @@ pub extern "C" fn syscall_handler(syscall_id: u64, arg1: u64, arg2: u64, arg3: u
             let n = unsafe { core::cmp::min(CURRENT_ARGS_LEN, buf.len()) };
             unsafe { buf[..n].copy_from_slice(&CURRENT_ARGS[..n]); }
             n as u64
+        }
+
+        // SYS_TIME(ms_ptr, ticks_ptr) -> 0 (writes u64s if non-null)
+        13 => {
+            let ms = crate::interrupts::uptime_ms();
+            let tk = crate::interrupts::ticks();
+            if arg1 != 0 {
+                if !is_user_ptr(arg1, 8) { return err(EFAULT); }
+                unsafe { *(arg1 as *mut u64) = ms; }
+            }
+            if arg2 != 0 {
+                if !is_user_ptr(arg2, 8) { return err(EFAULT); }
+                unsafe { *(arg2 as *mut u64) = tk; }
+            }
+            0
+        }
+
+        // SYS_YIELD() -> 0 (cooperative hint; also returns to scheduler on timer preempt later)
+        14 => { x86_64::instructions::hlt(); 0 }
+
+        // SYS_CHDIR(path_ptr,len)
+        11 => {
+            let Some(bytes) = user_slice(arg1, arg2) else { return err(EFAULT); };
+            let Ok(path) = core::str::from_utf8(bytes) else { return err(EINVAL); };
+            let uid = unsafe { CURRENT_UID };
+            match crate::fs::FS.lock().open(path, uid) { Ok(()) => 0, Err(e) => map_fs_err(e) }
+        }
+
+        // SYS_RENAME(ptr,len) buffer "old\0new"
+        12 => {
+            let Some(bytes) = user_slice(arg1, arg2) else { return err(EFAULT); };
+            let mut it = bytes.splitn(2, |&b| b == 0);
+            let old = core::str::from_utf8(it.next().unwrap_or(&[])).unwrap_or("");
+            let newn = core::str::from_utf8(it.next().unwrap_or(&[])).unwrap_or("");
+            if old.is_empty() || newn.is_empty() { return err(EINVAL); }
+            let uid = unsafe { CURRENT_UID };
+            match crate::fs::FS.lock().rename_path(old, newn, uid) { Ok(()) => 0, Err(e) => map_fs_err(e) }
         }
 
         _ => err(ENOSYS),

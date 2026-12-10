@@ -3,9 +3,13 @@ use x86_64::registers::control::Cr2;
 use lazy_static::lazy_static;
 use pic8259::ChainedPics;
 use spin;
+use core::sync::atomic::{AtomicU64, Ordering};
 use crate::drivers::keyboard;
 use crate::drivers::mouse;
 use crate::serial_println;
+
+pub static TICKS: AtomicU64 = AtomicU64::new(0);
+pub static TIMER_HZ: AtomicU64 = AtomicU64::new(100);
 
 pub const PIC_1_OFFSET: u8 = 32;
 pub const PIC_2_OFFSET: u8 = PIC_1_OFFSET + 8;
@@ -18,6 +22,7 @@ pub static PICS: spin::Mutex<ChainedPics> =
 pub enum InterruptIndex {
     Timer    = PIC_1_OFFSET,
     Keyboard = PIC_1_OFFSET + 1,
+    Com1     = PIC_1_OFFSET + 4,
     Mouse    = PIC_1_OFFSET + 12,
 }
 
@@ -45,6 +50,7 @@ lazy_static! {
         // Interruptions (PIC)
         idt[InterruptIndex::Timer.as_usize()].set_handler_fn(timer_interrupt_handler);
         idt[InterruptIndex::Keyboard.as_usize()].set_handler_fn(keyboard_interrupt_handler);
+        idt[InterruptIndex::Com1.as_usize()].set_handler_fn(com1_interrupt_handler);
         idt[InterruptIndex::Mouse.as_usize()].set_handler_fn(mouse_interrupt_handler);
         
         idt
@@ -60,11 +66,11 @@ pub fn init_pic() {
     unsafe {
         PICS.lock().initialize();
         
-        // Master: Timer (IRQ0) + Keyboard (IRQ1) + cascade (IRQ2)
+        // Master: Timer (IRQ0) + Keyboard (IRQ1) + cascade (IRQ2) + COM1 (IRQ4)
         // Slave: Mouse (IRQ12)
-        PICS.lock().write_masks(0xF8, 0xEF);
+        PICS.lock().write_masks(0xE8, 0xEF);
         
-        serial_println!("[PIC] Initialized - Timer, Keyboard and Mouse enabled");
+        serial_println!("[PIC] Initialized - Timer, Keyboard, COM1 and Mouse enabled");
     }
 }
 
@@ -115,8 +121,14 @@ extern "x86-interrupt" fn double_fault_handler(
     }
 }
 
+pub fn ticks() -> u64 { TICKS.load(Ordering::Relaxed) }
+pub fn uptime_ms() -> u64 {
+    let hz = TIMER_HZ.load(Ordering::Relaxed).max(1);
+    ticks().saturating_mul(1000) / hz
+}
+
 extern "x86-interrupt" fn timer_interrupt_handler(_stack_frame: InterruptStackFrame) {
-    // On ne fait rien pour l'instant, mais on doit notifier la fin de l'interruption
+    TICKS.fetch_add(1, Ordering::Relaxed);
     unsafe {
         PICS.lock().notify_end_of_interrupt(InterruptIndex::Timer.as_u8());
     }
@@ -153,5 +165,12 @@ extern "x86-interrupt" fn mouse_interrupt_handler(_stack_frame: InterruptStackFr
 
     unsafe {
         PICS.lock().notify_end_of_interrupt(InterruptIndex::Mouse.as_u8());
+    }
+}
+
+extern "x86-interrupt" fn com1_interrupt_handler(_stack_frame: InterruptStackFrame) {
+    crate::drivers::uart::on_irq();
+    unsafe {
+        PICS.lock().notify_end_of_interrupt(InterruptIndex::Com1.as_u8());
     }
 }
