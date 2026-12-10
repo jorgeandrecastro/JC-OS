@@ -1,4 +1,4 @@
-# JC-OS — Bare-Metal Operating System Kernel
+# JC-OS Bare-Metal Operating System Kernel
 
 A **minimalist operating system kernel** written in Rust, designed to run directly on x86_64 hardware without any underlying operating system.
 
