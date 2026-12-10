@@ -33,7 +33,7 @@ fn replace_input(command_buffer: &mut String, new: String) {
 }
 
 fn complete_buffer(buf: &mut String, uid: u32) {
-    let cmds = ["help","whoami","clear","stats","neofetch","run","loadbin","ia","mouse","ls","cd","mkdir","pwd","touch","echo","cat","rm","mv","edit","note","chmod","chown","useradd","userdel","logout","rt","control"];
+    let cmds = ["help","whoami","clear","stats","neofetch","run","loadbin","ia","mouse","ls","cd","mkdir","pwd","touch","echo","cat","rm","mv","edit","note","chmod","chown","useradd","userdel","logout","rt","control","inject","act","ml"];
     let parts: alloc::vec::Vec<&str> = buf.split_whitespace().collect();
     if parts.len() <= 1 && !buf.ends_with(' ') {
         let prefix = parts.get(0).copied().unwrap_or("");
@@ -205,7 +205,7 @@ pub async fn interpret_command(command: &str) {
         "help" => {
             println!("Commands: help, whoami, clear, stats, neofetch, run, loadbin, ia, mouse");
             println!("FS: ls, cd, mkdir, pwd, touch, echo > file, cat, rm, mv, edit, chmod, chown");
-            println!("RT/AI: stats, rt, control [ms|start|status|stop] [uart]");
+            println!("RT/AI: stats, rt, control [ms|start|status|stop] [uart|ipc], inject <0-200>, act, ml [status|load <path>|reset]");
             println!("Admin: useradd, userdel");
         },
 
@@ -657,12 +657,13 @@ pub async fn interpret_command(command: &str) {
         "control" => {
             let mut parts = args.split_whitespace();
             let sub = parts.next().unwrap_or("1000");
+            let parse_mode = |s: &str| match s { "uart" => 1u8, "ipc" => 2u8, _ => 0u8 };
             match sub {
                 "start" => {
                     let ms: u64 = parts.next().unwrap_or("1000").parse().unwrap_or(1000);
-                    let uart = parts.next().unwrap_or("") == "uart";
-                    if crate::robotics::start_background(ms, uart) {
-                        println!("[RT] background control started ({} ms){}", ms, if uart { " [uart]" } else { "" });
+                    let mode = parse_mode(parts.next().unwrap_or(""));
+                    if crate::robotics::start_background_mode(ms, mode) {
+                        println!("[RT] background control started ({} ms) mode={}", ms, mode);
                     } else {
                         println!("[RT] already running (use: control status / control stop)");
                     }
@@ -670,20 +671,56 @@ pub async fn interpret_command(command: &str) {
                 "stop" => { crate::robotics::stop_background(); println!("[RT] stop requested"); }
                 "status" => {
                     let st = crate::robotics::snapshot();
-                    println!("running={} safe_stop={} heartbeat_age_ms={}", crate::robotics::is_running(), crate::robotics::is_safe_stop(), crate::robotics::heartbeat_age_ms());
+                    println!("running={} safe_stop={} mode={} heartbeat_age_ms={}", crate::robotics::is_running(), crate::robotics::is_safe_stop(), crate::robotics::mode(), crate::robotics::heartbeat_age_ms());
                     println!("ticks={} target_us={} overruns={}", st.ticks, st.target_us, st.overruns);
                     println!("jitter_us min/avg/max = {}/{}/{}", st.min_jitter_us, st.avg_jitter_us, st.max_jitter_us);
                     println!("loop_us   min/avg/max = {}/{}/{}", st.loop_us_min, st.loop_us_avg, st.loop_us_max);
+                    println!("sensor={} actuator={} ipc(sensor/act drops)={}/{} {}/{}", crate::robotics::last_sensor(), crate::robotics::last_actuator(), crate::ipc::sensor_len(), crate::ipc::sensor_drops(), crate::ipc::actuator_len(), crate::ipc::actuator_drops());
                 }
                 _ => {
                     let ms: u64 = sub.parse().unwrap_or(1000);
-                    let uart = parts.next().unwrap_or("") == "uart";
-                    println!("[RT] control loop demo: {} ms (sensor->tinyML->PID->act){}", ms, if uart { " [uart sensor]" } else { "" });
-                    let st = crate::robotics::run_control_demo_opts(ms, uart);
+                    let mode = parse_mode(parts.next().unwrap_or(""));
+                    println!("[RT] control loop demo: {} ms (sensor->tinyML->PID->act) mode={}", ms, mode);
+                    let st = crate::robotics::run_control_demo_mode(ms, mode);
                     println!("ticks={} target_us={} overruns={}", st.ticks, st.target_us, st.overruns);
                     println!("jitter_us min/avg/max = {}/{}/{}", st.min_jitter_us, st.avg_jitter_us, st.max_jitter_us);
                     println!("loop_us   min/avg/max = {}/{}/{}", st.loop_us_min, st.loop_us_avg, st.loop_us_max);
                     println!("infer_ops={} (int8 fixed-point)", st.infer_ops);
+                }
+            }
+        },
+
+        "inject" => {
+            let v: u16 = args.trim().parse().unwrap_or(0);
+            let ok = crate::ipc::publish_sensor(v.min(200));
+            println!("inject sensor={} ok={}", v.min(200), ok);
+        },
+
+        "act" => {
+            match crate::ipc::read_actuator() {
+                Some(v) => println!("actuator={}", v),
+                None => println!("actuator=<empty>"),
+            }
+        },
+
+        "ml" => {
+            let mut parts = args.split_whitespace();
+            match parts.next().unwrap_or("status") {
+                "load" => {
+                    let path = parts.next().unwrap_or("");
+                    if path.is_empty() { println!("Usage: ml load <path>"); }
+                    else {
+                        let uid = { crate::auth::AUTH.lock().get_current_uid() };
+                        match crate::ml::load_from_fs(path, uid) {
+                            Ok(m) => println!("Model loaded: {} (w={:?} b={:?} scale={})", crate::ml::name_str(&m), m.w, m.b, m.out_scale),
+                            Err(e) => println!("Error: {}", e),
+                        }
+                    }
+                }
+                "reset" => { crate::ml::set_default(); println!("Model reset to builtin."); }
+                "status" | _ => {
+                    let m = crate::ml::get();
+                    println!("model={} loaded={} w={:?} b={:?} scale={}", crate::ml::name_str(&m), m.loaded, m.w, m.b, m.out_scale);
                 }
             }
         },

@@ -143,6 +143,7 @@ const EISDIR: u64 = 21;
 const ENOTDIR: u64 = 20;
 const EFAULT: u64 = 14;
 const ENOSYS: u64 = 38;
+const EAGAIN: u64 = 11;
 
 static mut LAST_EXIT_CODE: u64 = 0;
 pub fn last_exit_code() -> u64 { unsafe { LAST_EXIT_CODE } }
@@ -636,6 +637,24 @@ pub extern "C" fn syscall_handler(syscall_id: u64, arg1: u64, arg2: u64, arg3: u
 
         // SYS_YIELD() -> 0 (cooperative hint; also returns to scheduler on timer preempt later)
         14 => { x86_64::instructions::hlt(); 0 }
+
+        // SYS_IPC_PUB_SENSOR(val) -> 0/1
+        15 => { if crate::ipc::publish_sensor((arg1 & 0xFFFF) as u16) { 0 } else { err(EAGAIN) } }
+
+        // SYS_IPC_POP_ACTUATOR(ptr_u16) -> 0 or EAGAIN
+        16 => {
+            if !is_user_ptr(arg1, 2) { return err(EFAULT); }
+            match crate::ipc::read_actuator() {
+                Some(v) => { unsafe { *(arg1 as *mut u16) = v; } 0 }
+                None => err(EAGAIN),
+            }
+        }
+
+        // SYS_ML_INFER(sensor,setpoint) -> result (i32 as u64 bits)
+        17 => {
+            let r = crate::ml::infer(arg1 as i32, arg2 as i32);
+            (r as i64 as u64)
+        }
 
         // SYS_CHDIR(path_ptr,len)
         11 => {

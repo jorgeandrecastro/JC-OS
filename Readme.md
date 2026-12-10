@@ -57,4 +57,4 @@ Exemple FS depuis userland: `loadbin demo_file.bin 152` puis `run demo_file.bin`
 
 JC-OS se recentre sur la niche où un tiny kernel peut battre Linux: **robotique + IA embarquée déterministe** (latence/jitter/boot/surface d'attaque). Voir [docs/robotics-ai.md](docs/robotics-ai.md).
 
-Démo intégrée: `rt` / `control [ms]` (tick 1kHz PIT, stats jitter, boucle sensor -> tinyML int8 -> PID).
+Démo intégrée: `rt` / `control [ms]` (tick 1kHz PIT, stats jitter, boucle sensor -> tinyML int8 -> PID), IPC capteur/actuateur (`inject`/`act`), modèle tinyML chargeable (`ml load /models/pid.bin`).

@@ -61,9 +61,12 @@
 | `Tab` | Auto-complete command/path |
 | `Up/Down` | Command history |
 | `ia` | Ask AI assistant (requires AI bridge) |
+| `inject <0-200>` | Publish sensor value to IPC topic |
+| `act` | Pop/read actuator command from IPC topic |
+| `ml [status\|load <path>\|reset]` | TinyML int8 model (13-byte format) |
 | `mouse` | Show mouse position/buttons and drain click events |
 | `rt` | Show real-time tick info |
-| `control [ms\|start <ms>\|status\|stop] [uart]` | Deterministic control loop demo/task (sensor->tinyML->PID), optional COM1 sensor |
+| `control [ms\|start <ms>\|status\|stop] [uart\|ipc]` | Deterministic control loop demo/task (sensor->tinyML->PID), UART or IPC sensor |
 
 ### Editor Shortcuts (edit command)
 
@@ -203,5 +206,8 @@ Notes: FS commands accept paths (`/home/andre/file`, `..`). `run <path>` also ac
 | 12 | rename | (ptr, len) | buffer format: `old\0new` (same dir) |
 | 13 | time | (ms_ptr, ticks_ptr) | écrit uptime ms / ticks (u64) si pointeurs non nuls |
 | 14 | yield | () | hint coopératif (hlt) |
+| 15 | ipc_pub_sensor | (value) | publie un capteur (0..65535) sur topic IPC |
+| 16 | ipc_pop_actuator | (ptr_u16) | lit une commande actuateur depuis topic IPC |
+| 17 | ml_infer | (sensor, setpoint) | inférence tinyML int8 (retour i32) |
 
 Example: `run demo` (console) or load `userland/demo_file.bin` and `run demo_file.bin` (creates `hello.txt`).

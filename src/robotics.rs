@@ -35,22 +35,9 @@ static LAST_ACTUATOR: AtomicU64 = AtomicU64::new(0);
 
 fn i64_abs(v: i64) -> i64 { if v < 0 { -v } else { v } }
 
-// Tiny int8 "model": y = relu(W*x + b) >> shift, fixed-point.
+// Tiny int8 model (loaded from FS or builtin)
 fn tiny_infer(sensor: i32, setpoint: i32) -> i32 {
-    let x0 = sensor.clamp(-128, 127) as i8;
-    let x1 = setpoint.clamp(-128, 127) as i8;
-    let w = [3i8, -2i8, 1i8, 4i8];
-    let b = [0i32, 5, -3, 2];
-    let mut acc: i32 = 0;
-    let ins = [x0, x1, x0, x1];
-    let mut i = 0;
-    while i < 4 {
-        let mut v = (w[i] as i32) * (ins[i] as i32) + b[i];
-        if v < 0 { v = 0; }
-        acc += v;
-        i += 1;
-    }
-    (acc * 3 - 10) / 16
+    crate::ml::infer(sensor, setpoint)
 }
 
 pub fn start_background(duration_ms: u64, use_uart_sensor: bool) -> bool {
@@ -126,11 +113,13 @@ fn publish(stats: &RtStats) {
     LAST_HEARTBEAT_MS.store(crate::interrupts::uptime_ms(), Ordering::Relaxed);
 }
 
-pub fn run_control_demo(duration_ms: u64) -> RtStats {
-    run_control_demo_opts(duration_ms, false)
-}
+pub fn run_control_demo(duration_ms: u64) -> RtStats { run_control_demo_opts(duration_ms, false) }
 
 pub fn run_control_demo_opts(duration_ms: u64, use_uart_sensor: bool) -> RtStats {
+    run_control_demo_mode(duration_ms, if use_uart_sensor { 1 } else { 0 })
+}
+
+pub fn run_control_demo_mode(duration_ms: u64, mode: u8) -> RtStats {
     let hz = crate::interrupts::TIMER_HZ.load(Ordering::Relaxed).max(1);
     let target_us: u64 = 1_000_000 / hz;
     let total_ticks = (duration_ms.saturating_mul(hz)) / 1000;
@@ -165,8 +154,10 @@ pub fn run_control_demo_opts(duration_ms: u64, use_uart_sensor: bool) -> RtStats
         if dt_ticks > 1 { stats.overruns += dt_ticks - 1; }
         sum_jitter += i64_abs(jitter);
 
-        if use_uart_sensor {
-            if let Some(b) = crate::drivers::uart::try_read_byte() { sensor = ((b as i32) * 200) / 255; }
+        match mode {
+            1 => { if let Some(b) = crate::drivers::uart::try_read_byte() { sensor = ((b as i32) * 200) / 255; } }
+            2 => { if let Some(v) = crate::ipc::read_sensor() { sensor = (v as i32).clamp(0, 200); } }
+            _ => {}
         }
 
         let infer = tiny_infer(sensor, setpoint);
@@ -176,7 +167,11 @@ pub fn run_control_demo_opts(duration_ms: u64, use_uart_sensor: bool) -> RtStats
         let deriv = err - prev_err;
         prev_err = err;
         let control = (2 * err) + (integral / 32) + (deriv * 3) / 2 + infer / 8;
-        if !use_uart_sensor { sensor += control / 16; }
+        let actuator = (100 + (control / 8)).clamp(0, 200) as u16;
+        let _ = crate::ipc::publish_actuator(actuator);
+        LAST_SENSOR.store(sensor as u64, Ordering::Relaxed);
+        LAST_ACTUATOR.store(actuator as u64, Ordering::Relaxed);
+        if mode == 0 { sensor += control / 16; }
         if sensor > 200 { sensor = 200; }
         if sensor < -200 { sensor = -200; }
 
@@ -208,7 +203,7 @@ pub async fn control_task() {
         }
 
         let ms = DURATION_MS.load(Ordering::Relaxed);
-        let use_uart_sensor = USE_UART.load(Ordering::Relaxed);
+        let mode = MODE.load(Ordering::Relaxed);
         let hz = crate::interrupts::TIMER_HZ.load(Ordering::Relaxed).max(1);
         let target_us: u64 = 1_000_000 / hz;
         let total_ticks = (ms.saturating_mul(hz)) / 1000;
@@ -241,8 +236,10 @@ pub async fn control_task() {
             if dt_ticks > 1 { stats.overruns += dt_ticks - 1; }
             sum_jitter += i64_abs(jitter);
 
-            if use_uart_sensor {
-                if let Some(b) = crate::drivers::uart::try_read_byte() { sensor = ((b as i32) * 200) / 255; }
+            match mode {
+                1 => { if let Some(b) = crate::drivers::uart::try_read_byte() { sensor = ((b as i32) * 200) / 255; } }
+                2 => { if let Some(v) = crate::ipc::read_sensor() { sensor = (v as i32).clamp(0, 200); } }
+                _ => {}
             }
             let infer = tiny_infer(sensor, setpoint);
             stats.infer_ops += 4;
@@ -251,7 +248,11 @@ pub async fn control_task() {
             let deriv = err - prev_err;
             prev_err = err;
             let control = (2 * err) + (integral / 32) + (deriv * 3) / 2 + infer / 8;
-            if !use_uart_sensor { sensor += control / 16; } else { let _ = control; }
+            let actuator = (100 + (control / 8)).clamp(0, 200) as u16;
+            let _ = crate::ipc::publish_actuator(actuator);
+            LAST_SENSOR.store(sensor as u64, Ordering::Relaxed);
+            LAST_ACTUATOR.store(actuator as u64, Ordering::Relaxed);
+            if mode == 0 { sensor += control / 16; }
             if sensor > 200 { sensor = 200; }
             if sensor < -200 { sensor = -200; }
 
@@ -261,14 +262,13 @@ pub async fn control_task() {
             sum_loop_us = sum_loop_us.saturating_add(loop_us);
             stats.ticks += 1;
             if stats.ticks % 100 == 0 { publish(&stats); }
-            // watchdog
             if stats.overruns > (stats.ticks / 10).max(5) {
                 SAFE_STOP.store(true, Ordering::SeqCst);
                 crate::serial_println!("[RT][WATCHDOG] SAFE_STOP overruns={} ticks={}", stats.overruns, stats.ticks);
                 RUNNING.store(false, Ordering::SeqCst);
                 break;
             }
-            crate::task::yield_now().await; // let shell/other tasks run
+            crate::task::yield_now().await;
         }
 
         if stats.ticks == 0 { stats.min_jitter_us = 0; stats.max_jitter_us = 0; stats.avg_jitter_us = 0; stats.loop_us_min = 0; }

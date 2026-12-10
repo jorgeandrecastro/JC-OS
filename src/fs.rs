@@ -42,13 +42,35 @@ lazy_static! {
 
 impl RamFileSystem {
     pub fn new() -> Self {
-        Self {
+        let mut fs = Self {
             root: Directory {
                 inode: Inode { uid: 0, permissions: 0o755, node_type: NodeType::Directory },
                 entries: BTreeMap::new(),
             },
             cwd: Vec::new(),
+        };
+        // seed a default tinyML model (v1: 13 bytes)
+        let _ = fs.mkdir_p("/models", 0);
+        let model: [u8; 13] = [3u8, 0xFEu8, 1u8, 4u8, 0,0, 5,0, 0xFD,0xFF, 2,0, 16,];
+        let _ = fs.write_file_bytes("/models/pid.bin", &model, 0);
+        fs
+    }
+
+    fn mkdir_p(&mut self, path: &str, uid: u32) -> Result<(), &'static str> {
+        let parts = self.normalize_path(path)?;
+        let mut curr = &mut self.root;
+        for seg in parts {
+            let exists_dir = matches!(curr.entries.get(&seg), Some(FsNode::Directory(_)));
+            if !exists_dir {
+                if curr.entries.contains_key(&seg) { return Err("Name exists"); }
+                curr.entries.insert(seg.clone(), FsNode::Directory(Directory {
+                    inode: Inode { uid, permissions: 0o755, node_type: NodeType::Directory },
+                    entries: BTreeMap::new(),
+                }));
+            }
+            curr = match curr.entries.get_mut(&seg) { Some(FsNode::Directory(d)) => d, _ => return Err("Not a directory") };
         }
+        Ok(())
     }
 
     fn perm_bits(inode: &Inode, uid: u32) -> u16 {

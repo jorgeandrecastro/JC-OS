@@ -46,3 +46,29 @@ Contrôleur robotique x86 (PC industriel / SBC) avec:
 - Boot -> boucle active < 1 s.
 - Binaire kernel minimal, RAM fixe maîtrisée.
 - Aucune allocation non bornée dans le chemin temps-réel.
+
+## Implémenté (MVP)
+
+- PIT 1kHz + compteur de ticks/uptime (`rt`, `stats`).
+- TSC calibré au boot (timing µs pour mesure de boucle).
+- Démo boucle déterministe `control` (bloquante) / `control start <ms> [uart|ipc]` (tâche fond) avec stats jitter/overruns/loop_us.
+- TinyML int8 embarqué (capteur -> inférence -> commande PID), modèle chargeable depuis FS (`ml load <path>`, format 13 octets).
+- Entrée capteur: simulée, UART COM1 (ring buffer IRQ), ou IPC lock-free (`inject <0-200>`).
+- Watchdog simple: safe-stop si overruns excessifs.
+
+## Test rapide
+
+```bash
+cargo +nightly-2023-08-01 bootimage
+qemu-system-x86_64 -drive format=raw,file=target/x86_64-jc-os/debug/bootimage-jc-os.bin -serial stdio
+# login andre/admin123
+rt
+control 1000
+control start 3000 ipc
+inject 120
+control status
+control stop
+ml status
+ml load /models/pid.bin
+act
+```

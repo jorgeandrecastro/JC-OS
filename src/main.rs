@@ -28,6 +28,7 @@ mod syscalls; // Nouveau : Gestion des interruptions logicielles
 mod user;     // Nouveau : Espace utilisateur (Ring 3)
 mod robotics; // Demo robotique/IA deterministe
 mod ipc;      // IPC lock-free capteur/commande
+mod ml;       // tinyML int8 model loader
 
 // --- CONFIGURATION DE LA PILE UTILISATEUR ---
 entry_point!(kernel_main);
