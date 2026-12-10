@@ -2,6 +2,8 @@
 // [Copyright 2026 Andre - Apache 2.0]
 
 use crate::vga_buffer;
+use crossbeam_queue::ArrayQueue;
+use lazy_static::lazy_static;
 use spin::Mutex;
 use x86_64::instructions::{interrupts, port::Port};
 
@@ -26,6 +28,25 @@ pub struct Buttons {
     pub left: bool,
     pub right: bool,
     pub middle: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MouseEvent {
+    pub x: usize,
+    pub y: usize,
+    pub button: MouseButton,
+    pub pressed: bool,
+}
+
+lazy_static! {
+    pub static ref MOUSE_EVENTS: ArrayQueue<MouseEvent> = ArrayQueue::new(64);
 }
 
 struct MouseState {
@@ -70,7 +91,7 @@ impl MouseState {
         let dx = self.packet[1] as i32 - if flags & 0x10 != 0 { 256 } else { 0 };
         let dy = self.packet[2] as i32 - if flags & 0x20 != 0 { 256 } else { 0 };
 
-        self.buttons = Buttons {
+        let new_buttons = Buttons {
             left: flags & 0x01 != 0,
             right: flags & 0x02 != 0,
             middle: flags & 0x04 != 0,
@@ -79,8 +100,23 @@ impl MouseState {
         // L'axe Y de la souris est inversé par rapport à l'écran
         self.raw_x = (self.raw_x + dx).clamp(0, SCREEN_W * X_DIV - 1);
         self.raw_y = (self.raw_y - dy).clamp(0, SCREEN_H * Y_DIV - 1);
+        let (x, y) = self.cell();
 
+        Self::emit_button_events(self.buttons, new_buttons, x, y);
+        self.buttons = new_buttons;
         self.render();
+    }
+
+    fn emit_button_events(old: Buttons, new: Buttons, x: usize, y: usize) {
+        Self::emit_button(old.left, new.left, MouseButton::Left, x, y);
+        Self::emit_button(old.right, new.right, MouseButton::Right, x, y);
+        Self::emit_button(old.middle, new.middle, MouseButton::Middle, x, y);
+    }
+
+    fn emit_button(old: bool, new: bool, button: MouseButton, x: usize, y: usize) {
+        if old != new {
+            let _ = MOUSE_EVENTS.push(MouseEvent { x, y, button, pressed: new });
+        }
     }
 
     /// Redessine le curseur seulement si la cellule a changé.
@@ -225,4 +261,9 @@ pub fn position() -> (usize, usize) {
 /// État actuel des boutons.
 pub fn buttons() -> Buttons {
     interrupts::without_interrupts(|| MOUSE_STATE.lock().buttons)
+}
+
+/// Prochain événement clic (press/release), s'il y en a un.
+pub fn poll_event() -> Option<MouseEvent> {
+    MOUSE_EVENTS.pop()
 }

@@ -73,7 +73,11 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
 
     // 4. Drivers
     drivers::keyboard::init();
-    crate::drivers::mouse::init();
+    if let Err(e) = crate::drivers::mouse::init() {
+        serial_println!("[MOUSE] init error: {:?}", e);
+    } else {
+        serial_println!("[MOUSE] PS/2 mouse initialized");
+    }
     x86_64::instructions::interrupts::enable();
 
     display_screen();

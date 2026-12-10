@@ -114,7 +114,7 @@ pub async fn interpret_command(command: &str) {
 
     match cmd {
         "help" => {
-            println!("Commands: help, info, whoami, clear, stats, neofetch, run, ia");
+            println!("Commands: help, info, whoami, clear, stats, neofetch, run, ia, mouse");
             println!("FS: ls, cd <dir>, mkdir <name>, pwd, touch <file>, echo <text> > <file>, cat <file>, rm <file>, edit <file>");
         },
 
@@ -419,6 +419,26 @@ pub async fn interpret_command(command: &str) {
             println!("  _/       User : {}", crate::auth::AUTH.lock().get_current_username());
             println!(" _/_/_/    CPU  : x86_64 Bare Metal");
             println!("           Time : {:02}:{:02}:{:02}", time.hours, time.minutes, time.seconds);
+        },
+
+        "mouse" => {
+            let (x, y) = crate::drivers::mouse::position();
+            let b = crate::drivers::mouse::buttons();
+            println!("Mouse: x={} y={} left={} right={} middle={}", x, y, b.left, b.right, b.middle);
+            println!("Click events (drained):");
+            let mut n = 0;
+            while let Some(ev) = crate::drivers::mouse::poll_event() {
+                let btn = match ev.button {
+                    crate::drivers::mouse::MouseButton::Left => "left",
+                    crate::drivers::mouse::MouseButton::Right => "right",
+                    crate::drivers::mouse::MouseButton::Middle => "middle",
+                };
+                let action = if ev.pressed { "down" } else { "up" };
+                println!(" - {} {} @ ({},{})", btn, action, ev.x, ev.y);
+                n += 1;
+                if n >= 16 { break; }
+            }
+            if n == 0 { println!(" (none)"); }
         },
 
         _ => println!("Unknown command: {}", cmd),

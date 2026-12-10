@@ -81,10 +81,10 @@ This project demonstrates the fundamentals of OS creation:
 - **PS/2 mouse interface** via ports 0x60/0x64
 - **3-byte packet protocol** for movement and button data
 - **Movement delta calculation** with sign extension
-- **Cursor position tracking** with screen boundary clamping
+- **VGA cursor rendering** (cell inversion) with boundary clamping
+- **Button state + click events** (press/release queue, left/right/middle)
 - **Mouse state management** with phase-based packet decoding
-- **Auxiliary port enablement** for mouse device
-- **Data reporting activation** for real-time input
+- **Auxiliary port enablement** and IRQ12 handling
 
 ### Task Scheduling
 - **Async/await support** with Rust futures
@@ -1211,7 +1211,7 @@ The image is then created in `target/x86_64-jc-os/debug/bootimage-jc-os.bin` (de
 - [x] **System Calls** - User-mode to kernel-mode transitions (IMPLEMENTED v0.4.1)
 - [x] **Page Fault Handler** - Memory error reporting and debugging (IMPLEMENTED v0.4.1)
 - [x] **Exception Handlers** - Complete IDT exception coverage (IMPLEMENTED v0.4.1)
-- [ ] **Mouse Cursor Rendering** - Visual cursor with click event handling
+- [x] **Mouse Cursor Rendering** - Visual cursor with click event handling
 - [ ] **Kernel Heap Expansion** - Dynamic heap growth based on demand
 - [ ] **Persistent Storage** - Disk driver with FAT32 reading/writing
 - [ ] **Advanced Shell** - Tab completion, command history, environment variables
