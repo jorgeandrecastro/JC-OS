@@ -40,6 +40,18 @@ pub fn read_byte() -> u8 {
     SERIAL1.lock().receive() // .receive() attend déjà que la donnée soit prête
 }
 
+/// Lit un octet si disponible (non bloquant)
+pub fn try_read_byte() -> Option<u8> {
+    use x86_64::instructions::{interrupts, port::Port};
+    interrupts::without_interrupts(|| {
+        let mut lsr: Port<u8> = Port::new(0x3FD); // LSR
+        let mut data: Port<u8> = Port::new(0x3F8);
+        unsafe {
+            if lsr.read() & 0x01 != 0 { Some(data.read()) } else { None }
+        }
+    })
+}
+
 /// Lit une ligne complète en ignorant les caractères de contrôle initiaux
 pub fn read_line() -> alloc::string::String {
     let mut s = alloc::string::String::new();

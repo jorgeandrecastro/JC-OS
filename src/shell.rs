@@ -115,7 +115,8 @@ pub async fn interpret_command(command: &str) {
     match cmd {
         "help" => {
             println!("Commands: help, whoami, clear, stats, neofetch, run, loadbin, ia, mouse");
-            println!("FS: ls, cd, mkdir, pwd, touch, echo > file, cat, rm, edit");
+            println!("FS: ls, cd, mkdir, pwd, touch, echo > file, cat, rm, edit, chmod, chown");
+            println!("Admin: useradd, userdel");
         },
 
         "edit" | "type" => {
@@ -210,13 +211,32 @@ pub async fn interpret_command(command: &str) {
                         Ok(new_uid) => {
                             println!("[AUTH] User '{}' created with UID {}.", new_username, new_uid);
                             let mut fs = crate::fs::FS.lock();
-                            let _ = fs.room("home", 0); 
+                            let _ = fs.room("/home", 0); 
                             let old_cwd = fs.cwd.clone();
                             if fs.open("/home", 0).is_ok() {
                                 let _ = fs.room(new_username, new_uid);
                             }
                             fs.cwd = old_cwd;
                         },
+                        Err(e) => println!("[ERROR] {}", e),
+                    }
+                }
+            }
+        },
+
+        "userdel" => {
+            let is_admin = {
+                let auth = crate::auth::AUTH.lock();
+                auth.current_user.as_ref().map(|u| u.role == crate::auth::Role::Admin).unwrap_or(false)
+            };
+            if !is_admin {
+                println!("[PERMISSION DENIED] Only administrators can delete users.");
+            } else {
+                let name = args.trim();
+                if name.is_empty() { println!("Usage: userdel <username>"); }
+                else {
+                    match crate::auth::AUTH.lock().delete_user(name) {
+                        Ok(()) => println!("[AUTH] User '{}' deleted.", name),
                         Err(e) => println!("[ERROR] {}", e),
                     }
                 }
@@ -394,31 +414,109 @@ pub async fn interpret_command(command: &str) {
         },
 
         "loadbin" => {
+            // Usage: loadbin <name> <size> [hex]
             let mut p = args.split_whitespace();
             let name = p.next().unwrap_or("");
             let size_s = p.next().unwrap_or("");
+            let mode = p.next().unwrap_or("raw");
             if name.is_empty() || size_s.is_empty() {
-                println!("Usage: loadbin <name> <size_bytes>");
-                println!("Then host sends: BIN:<name>:<size>:\\n<raw bytes>");
+                println!("Usage: loadbin <name> <size_bytes> [raw|hex]");
+                println!("raw: send <size> raw bytes; hex: send 2*size hex chars");
+                println!("ESC cancels while waiting.");
             } else {
                 let size: usize = size_s.parse().unwrap_or(0);
                 if size == 0 || size > 65536 {
                     println!("Error: invalid size (1..65536)");
                 } else {
-                    println!("[LOADBIN] Ready. Send {} raw bytes on serial...", size);
-                    serial_println!("LOADBIN_READY:{}:{}", name, size);
+                    let hex_mode = mode == "hex";
+                    println!("[LOADBIN] Ready ({}). Send {} bytes. ESC to cancel.", if hex_mode { "hex" } else { "raw" }, size);
+                    if hex_mode { serial_println!("LOADBIN_READY_HEX:{}:{}", name, size); }
+                    else { serial_println!("LOADBIN_READY:{}:{}", name, size); }
+
                     let mut data = alloc::vec::Vec::with_capacity(size);
-                    data.resize(size, 0u8);
-                    for i in 0..size { data[i] = crate::serial::read_byte(); }
-                    match crate::fs::FS.lock().write_file_bytes(name, &data, current_uid) {
-                        Ok(()) => println!("[LOADBIN] '{}' loaded ({} bytes).", name, size),
-                        Err(e) => println!("[LOADBIN] Error: {}", e),
+                    let mut nibble: Option<u8> = None;
+                    let mut cancelled = false;
+                    let mut idle: u32 = 0;
+                    while data.len() < size {
+                        // ESC cancel
+                        if let Some(key) = crate::drivers::keyboard::KEY_QUEUE.pop() {
+                            if matches!(key, pc_keyboard::DecodedKey::RawKey(pc_keyboard::KeyCode::Escape)) {
+                                cancelled = true;
+                                break;
+                            }
+                        }
+
+                        if let Some(b) = crate::serial::try_read_byte() {
+                            idle = 0;
+                            if hex_mode {
+                                let v = match b {
+                                    b'0'..=b'9' => Some(b - b'0'),
+                                    b'a'..=b'f' => Some(b - b'a' + 10),
+                                    b'A'..=b'F' => Some(b - b'A' + 10),
+                                    _ => None,
+                                };
+                                if let Some(n) = v {
+                                    if let Some(h) = nibble { data.push((h << 4) | n); nibble = None; }
+                                    else { nibble = Some(n); }
+                                }
+                            } else {
+                                data.push(b);
+                            }
+                        } else {
+                            idle = idle.saturating_add(1);
+                            if idle > 5_000_000 {
+                                println!("[LOADBIN] Timeout waiting for data.");
+                                cancelled = true;
+                                break;
+                            }
+                            crate::task::yield_now().await;
+                        }
+                    }
+
+                    if cancelled {
+                        println!("[LOADBIN] Cancelled ({} / {} bytes).", data.len(), size);
+                    } else {
+                        match crate::fs::FS.lock().write_file_bytes(name, &data, current_uid) {
+                            Ok(()) => println!("[LOADBIN] '{}' loaded ({} bytes).", name, size),
+                            Err(e) => println!("[LOADBIN] Error: {}", e),
+                        }
                     }
                 }
             }
         },
         "whoami" => println!("{}", crate::auth::AUTH.lock().get_current_username()),
         "clear" => vga_buffer::clear_screen(),
+        "chmod" => {
+            let mut p = args.split_whitespace();
+            let mode_s = p.next().unwrap_or("");
+            let path = p.next().unwrap_or("");
+            if mode_s.is_empty() || path.is_empty() { println!("Usage: chmod <octal> <path>"); }
+            else {
+                let mode = u16::from_str_radix(mode_s, 8).unwrap_or(0xFFFF);
+                if mode > 0o777 { println!("Error: invalid mode"); }
+                else {
+                    match crate::fs::FS.lock().chmod(path, mode, current_uid) {
+                        Ok(()) => println!("Mode updated."),
+                        Err(e) => println!("Error: {}", e),
+                    }
+                }
+            }
+        },
+
+        "chown" => {
+            let mut p = args.split_whitespace();
+            let uid_s = p.next().unwrap_or("");
+            let path = p.next().unwrap_or("");
+            if uid_s.is_empty() || path.is_empty() { println!("Usage: chown <uid> <path> (root)"); }
+            else {
+                let new_uid: u32 = uid_s.parse().unwrap_or(u32::MAX);
+                match crate::fs::FS.lock().chown(path, new_uid, current_uid) {
+                    Ok(()) => println!("Owner updated."),
+                    Err(e) => println!("Error: {}", e),
+                }
+            }
+        },
+
         "stats" => {
             let (file_count, total_bytes) = crate::fs::FS.lock().get_stats();
             println!("Items: {} | Usage: {} bytes", file_count, total_bytes);

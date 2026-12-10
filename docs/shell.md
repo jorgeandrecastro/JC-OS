@@ -8,6 +8,7 @@
 | whoami  | Display current authenticated user |
 | logout  | End current session |
 | useradd | Create new user (Admin only) |
+| userdel | Delete user (Admin only) |
 
 ### File Management
 
@@ -23,8 +24,10 @@
 | `rm` | Delete file/directory (`drop` alias) | `rm <filename>` |
 | `edit` | Interactive file editor (`type` alias) | `edit <filename>` |
 | `note` | Create file with content (legacy) | `note <filename> <content>` |
-| `loadbin` | Load raw binary from serial into current dir | `loadbin <name> <size_bytes>` |
-| `run` | Run Ring3 builtin/demo/FS binary (admin) | `run`, `run demo`, `run <file>` |
+| `loadbin` | Load binary from serial (`raw`/`hex`, ESC cancels) | `loadbin <name> <size> [raw\|hex]` |
+| `run` | Run Ring3 builtin/demo/FS binary (admin) | `run`, `run demo`, `run <path>` |
+| `chmod` | Change mode (octal) | `chmod 644 <path>` |
+| `chown` | Change owner UID (root) | `chown 1000 <path>` |
 
 ### Navigation
 

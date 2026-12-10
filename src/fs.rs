@@ -245,6 +245,40 @@ impl RamFileSystem {
         Ok(())
     }
 
+    pub fn chmod(&mut self, path: &str, mode: u16, uid: u32) -> Result<(), &'static str> {
+        let parts = self.normalize_path(path)?;
+        let name = parts.last().ok_or("Invalid path")?.clone();
+        let mut parent_parts = parts;
+        parent_parts.pop();
+        self.check_traverse(&parent_parts, uid)?;
+        let parent = self.dir_for_mut(&parent_parts)?;
+        let inode = match parent.entries.get_mut(&name) {
+            Some(FsNode::File(f)) => &mut f.inode,
+            Some(FsNode::Directory(d)) => &mut d.inode,
+            None => return Err("Not found"),
+        };
+        if uid != 0 && inode.uid != uid { return Err("Permission denied"); }
+        inode.permissions = mode & 0o777;
+        Ok(())
+    }
+
+    pub fn chown(&mut self, path: &str, new_uid: u32, uid: u32) -> Result<(), &'static str> {
+        if uid != 0 { return Err("Permission denied"); }
+        let parts = self.normalize_path(path)?;
+        let name = parts.last().ok_or("Invalid path")?.clone();
+        let mut parent_parts = parts;
+        parent_parts.pop();
+        self.check_traverse(&parent_parts, uid)?;
+        let parent = self.dir_for_mut(&parent_parts)?;
+        let inode = match parent.entries.get_mut(&name) {
+            Some(FsNode::File(f)) => &mut f.inode,
+            Some(FsNode::Directory(d)) => &mut d.inode,
+            None => return Err("Not found"),
+        };
+        inode.uid = new_uid;
+        Ok(())
+    }
+
     pub fn get_stats(&self) -> (usize, usize) {
         fn traverse(dir: &Directory) -> (usize, usize) {
             let mut count = 0;
