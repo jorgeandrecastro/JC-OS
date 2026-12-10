@@ -494,8 +494,11 @@ pub async fn interpret_command(command: &str) {
                         Err(e) => println!("[RUN ERROR] {}", e),
                     }
                 } else {
-                    // Execute binary from FS (flat or ELF64)
-                    match crate::syscalls::exec_from_path(arg, uid) {
+                    // Execute binary from FS (flat or ELF64). args passed to SYS_GETARGS.
+                    let mut it = arg.splitn(2, ' ');
+                    let path = it.next().unwrap_or("");
+                    let prog_args = it.next().unwrap_or("");
+                    match crate::syscalls::exec_from_path_with_args(path, prog_args, uid) {
                         Ok(()) => println!("[USER] exit code: {}", crate::syscalls::last_exit_code()),
                         Err(e) => println!("[RUN ERROR] {}", e),
                     }
@@ -527,8 +530,8 @@ pub async fn interpret_command(command: &str) {
                     let mut nibble: Option<u8> = None;
                     let mut cancelled = false;
                     let mut idle: u32 = 0;
+                    let mut checksum: u32 = 0;
                     while data.len() < size {
-                        // ESC cancel
                         if let Some(key) = crate::drivers::keyboard::KEY_QUEUE.pop() {
                             if matches!(key, pc_keyboard::DecodedKey::RawKey(pc_keyboard::KeyCode::Escape)) {
                                 cancelled = true;
@@ -536,7 +539,10 @@ pub async fn interpret_command(command: &str) {
                             }
                         }
 
-                        if let Some(b) = crate::serial::try_read_byte() {
+                        let mut progressed = false;
+                        while data.len() < size {
+                            let Some(b) = crate::serial::try_read_byte() else { break; };
+                            progressed = true;
                             idle = 0;
                             if hex_mode {
                                 let v = match b {
@@ -546,15 +552,18 @@ pub async fn interpret_command(command: &str) {
                                     _ => None,
                                 };
                                 if let Some(n) = v {
-                                    if let Some(h) = nibble { data.push((h << 4) | n); nibble = None; }
+                                    if let Some(h) = nibble { let byte = (h << 4) | n; checksum = checksum.wrapping_add(byte as u32); data.push(byte); nibble = None; }
                                     else { nibble = Some(n); }
                                 }
                             } else {
+                                checksum = checksum.wrapping_add(b as u32);
                                 data.push(b);
                             }
-                        } else {
+                        }
+
+                        if !progressed {
                             idle = idle.saturating_add(1);
-                            if idle > 5_000_000 {
+                            if idle > 8_000_000 {
                                 println!("[LOADBIN] Timeout waiting for data.");
                                 cancelled = true;
                                 break;
@@ -567,7 +576,10 @@ pub async fn interpret_command(command: &str) {
                         println!("[LOADBIN] Cancelled ({} / {} bytes).", data.len(), size);
                     } else {
                         match crate::fs::FS.lock().write_file_bytes(name, &data, current_uid) {
-                            Ok(()) => println!("[LOADBIN] '{}' loaded ({} bytes).", name, size),
+                            Ok(()) => {
+                                println!("[LOADBIN] '{}' loaded ({} bytes, sum={}).", name, size, checksum);
+                                serial_println!("LOADBIN_OK:{}:{}:{}", name, size, checksum);
+                            }
                             Err(e) => println!("[LOADBIN] Error: {}", e),
                         }
                     }

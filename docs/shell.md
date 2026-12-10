@@ -195,5 +195,6 @@ Notes: FS commands accept paths (`/home/andre/file`, `..`). `run <path>` also ac
 | 7 | mkdir | (path_ptr, len) | creates directory (path-aware) |
 | 8 | stat | (path_ptr, path_len, out_ptr, 16) | out: u16 mode,u16 kind(1=file/2=dir),u32 uid,u64 size |
 | 9 | lseek | (fd, offset, whence) | whence: 0=SET 1=CUR 2=END |
+| 10 | getargs | (ptr, len) | copies program args string passed to `run <path> <args>` |
 
 Example: `run demo` (console) or load `userland/demo_file.bin` and `run demo_file.bin` (creates `hello.txt`).

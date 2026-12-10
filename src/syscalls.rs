@@ -41,6 +41,8 @@ syscall_entry:
 static mut KERNEL_RETURN_RSP: u64 = 0;
 static mut KERNEL_RETURN_RIP: u64 = 0;
 static mut CURRENT_UID: u32 = 0;
+static mut CURRENT_ARGS: [u8; 256] = [0; 256];
+static mut CURRENT_ARGS_LEN: usize = 0;
 
 const USER_BASE: u64 = 0x0000_4000_0000;
 const USER_CODE_BASE: u64 = 0x0000_4000_0000;
@@ -201,6 +203,14 @@ const SEEK_END: u64 = 2;
 
 pub fn set_current_uid(uid: u32) { unsafe { CURRENT_UID = uid; } }
 pub fn reset_fds() { FD_TABLE.lock().clear(); }
+pub fn set_current_args(args: &str) {
+    unsafe {
+        let b = args.as_bytes();
+        let n = core::cmp::min(b.len(), CURRENT_ARGS.len());
+        CURRENT_ARGS[..n].copy_from_slice(&b[..n]);
+        CURRENT_ARGS_LEN = n;
+    }
+}
 
 fn do_exit(code: u64) -> ! {
     unsafe {
@@ -317,13 +327,18 @@ pub fn exec_elf_binary(bytes: &[u8], uid: u32) -> Result<(), &'static str> {
     Ok(())
 }
 
-pub fn exec_from_path(path: &str, uid: u32) -> Result<(), &'static str> {
+pub fn exec_from_path_with_args(path: &str, args: &str, uid: u32) -> Result<(), &'static str> {
+    set_current_args(args);
     let bytes = crate::fs::FS.lock().read_file_bytes(path, uid)?;
     if bytes.starts_with(b"\x7FELF") {
         exec_elf_binary(&bytes, uid)
     } else {
         exec_flat_binary(&bytes, uid)
     }
+}
+
+pub fn exec_from_path(path: &str, uid: u32) -> Result<(), &'static str> {
+    exec_from_path_with_args(path, "", uid)
 }
 
 #[no_mangle]
@@ -487,6 +502,14 @@ pub extern "C" fn syscall_handler(syscall_id: u64, arg1: u64, arg2: u64, arg3: u
             }
             slot.pos = core::cmp::min(npos, slot.data.len());
             slot.pos as u64
+        }
+
+        // SYS_GETARGS(ptr,len) -> n
+        10 => {
+            let Some(buf) = user_slice_mut(arg1, arg2) else { return err(EFAULT); };
+            let n = unsafe { core::cmp::min(CURRENT_ARGS_LEN, buf.len()) };
+            unsafe { buf[..n].copy_from_slice(&CURRENT_ARGS[..n]); }
+            n as u64
         }
 
         _ => err(ENOSYS),
