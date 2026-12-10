@@ -133,6 +133,11 @@ impl RamFileSystem {
     }
 
     pub fn read_file(&self, name: &str, uid: u32) -> Result<String, &'static str> {
+        let bytes = self.read_file_bytes(name, uid)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    pub fn read_file_bytes(&self, name: &str, uid: u32) -> Result<Vec<u8>, &'static str> {
         let current_dir = self.get_current_dir();
         if !Self::can_exec(&current_dir.inode, uid) {
             return Err("Permission denied");
@@ -140,7 +145,7 @@ impl RamFileSystem {
         match current_dir.entries.get(name) {
             Some(FsNode::File(f)) => {
                 if !Self::can_read(&f.inode, uid) { return Err("Permission denied"); }
-                Ok(String::from_utf8_lossy(&f.data).into_owned())
+                Ok(f.data.clone())
             }
             Some(FsNode::Directory(_)) => Err("Is a directory"),
             None => Err("File not found"),

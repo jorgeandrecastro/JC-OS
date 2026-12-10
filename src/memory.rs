@@ -1,5 +1,5 @@
 use x86_64::{
-    structures::paging::{PageTable, OffsetPageTable, PhysFrame, Size4KiB, FrameAllocator, PageTableFlags},
+    structures::paging::{PageTable, OffsetPageTable, PhysFrame, Size4KiB, FrameAllocator, PageTableFlags, Page, Mapper, mapper::MapToError},
     VirtAddr, PhysAddr,
 };
 use bootloader::bootinfo::{MemoryMap, MemoryRegionType};
@@ -9,6 +9,7 @@ use crate::serial_println;
 // Stockage global pour le shell et les drivers
 pub static MAPPER: Mutex<Option<OffsetPageTable<'static>>> = Mutex::new(None);
 pub static PHYS_MEM_OFFSET: Mutex<Option<VirtAddr>> = Mutex::new(None);
+pub static FRAME_ALLOCATOR: Mutex<Option<BootInfoFrameAllocator>> = Mutex::new(None);
 
 /// Initialise le système de mémoire global.
 pub unsafe fn init_global(physical_memory_offset: VirtAddr) {
@@ -20,6 +21,34 @@ pub unsafe fn init_global(physical_memory_offset: VirtAddr) {
     
     // On sauvegarde l'offset pour force_user_access plus tard
     *PHYS_MEM_OFFSET.lock() = Some(physical_memory_offset);
+}
+
+/// Mappe une page user (PRESENT|WRITABLE|USER_ACCESSIBLE). Si déjà mappée, force les flags.
+pub unsafe fn map_user_page(addr: VirtAddr) -> Result<(), &'static str> {
+    let mut mapper_lock = MAPPER.lock();
+    let mapper = mapper_lock.as_mut().ok_or("Mapper not initialized")?;
+    let mut fa_lock = FRAME_ALLOCATOR.lock();
+    let frame_allocator = fa_lock.as_mut().ok_or("Frame allocator not initialized")?;
+    let page: Page<Size4KiB> = Page::containing_address(addr);
+    let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
+
+    if mapper.translate_page(page).is_ok() {
+        let phys_off = PHYS_MEM_OFFSET.lock().ok_or("No phys offset")?;
+        let _ = force_user_access(phys_off, addr);
+        return Ok(());
+    }
+
+    let frame = frame_allocator.allocate_frame().ok_or("No free frame")?;
+    match mapper.map_to(page, frame, flags, frame_allocator) {
+        Ok(flush) => { flush.flush(); Ok(()) }
+        Err(MapToError::PageAlreadyMapped(_)) => {
+            let phys_off = PHYS_MEM_OFFSET.lock().ok_or("No phys offset")?;
+            let _ = force_user_access(phys_off, addr);
+            Ok(())
+        }
+        Err(MapToError::FrameAllocationFailed) => Err("Frame allocation failed"),
+        Err(MapToError::ParentEntryHugePage) => Err("Huge page in path"),
+    }
 }
 
 /// Récupère la table de niveau 4 active.

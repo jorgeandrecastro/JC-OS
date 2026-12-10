@@ -2,6 +2,9 @@ use x86_64::registers::model_specific::{LStar, SFMask, Efer, EferFlags, GsBase, 
 use x86_64::registers::rflags::RFlags;
 use x86_64::VirtAddr;
 use core::arch::global_asm;
+use alloc::string::String;
+use alloc::vec::Vec;
+use spin::Mutex;
 
 // Assembleur : Gestion de l'entrée et de la sortie du Ring 3
 global_asm!(r#"
@@ -18,13 +21,12 @@ syscall_entry:
     push rcx                # Sauvegarde RIP de retour (sysret utilise RCX)
 
     # Rearrange arguments for System V ABI calling convention
-    # User passes: rax=ID, rdi=arg1, rsi=arg2
-    # We need:    rdi=ID, rsi=arg1, rdx=arg2
-    mov rdx, rsi            # rdx = arg2 (was in rsi)
-    mov rsi, rdi            # rsi = arg1 (was in rdi)
-    mov rdi, rax            # rdi = syscall ID (was in rax)
+    # User: rax=ID, rdi=a1, rsi=a2, rdx=a3  =>  C: (rdi=ID, rsi=a1, rdx=a2, rcx=a3)
+    mov rcx, rdx            # rcx = arg3
+    mov rdx, rsi            # rdx = arg2
+    mov rsi, rdi            # rsi = arg1
+    mov rdi, rax            # rdi = syscall ID
 
-    # Call the handler with proper arguments
     call syscall_handler
 
     # Restauration du contexte
@@ -38,6 +40,15 @@ syscall_entry:
 
 static mut KERNEL_RETURN_RSP: u64 = 0;
 static mut KERNEL_RETURN_RIP: u64 = 0;
+static mut CURRENT_UID: u32 = 0;
+
+const USER_BASE: u64 = 0x0000_4000_0000;
+const USER_CODE_BASE: u64 = 0x0000_4000_0000;
+const USER_DATA_BASE: u64 = 0x0000_4001_0000;
+const USER_STACK_TOP: u64 = 0x0000_4002_0000;
+const USER_STACK_PAGES: u64 = 4; // 16 KiB
+const USER_MAX_PAGES: u64 = 16;  // 64 KiB program max
+const USER_MAX_BYTES: usize = (USER_MAX_PAGES * 4096) as usize;
 
 #[repr(C)]
 struct KernelData {
@@ -109,47 +120,225 @@ pub fn set_kernel_stack(stack_addr: u64) {
     }
 }
 
-#[no_mangle]
-pub extern "C" fn syscall_handler(syscall_id: u64, arg1: u64, arg2: u64) -> u64 {
-    match syscall_id {
-        // --- SYS_EXIT ---
-        0 => unsafe {
-            // Reprise du contexte shell (Ring 0) sauvegardé avant jump_to_user.
-            let rsp = KERNEL_RETURN_RSP;
-            let rip = KERNEL_RETURN_RIP;
-            if rsp == 0 || rip == 0 {
-                loop { x86_64::instructions::hlt(); }
-            }
-            // syscall_entry a fait swapgs + push rcx/r11 ; on restaure un état kernel cohérent.
-            core::arch::asm!(
-                "swapgs",
-                "mov rsp, {rsp}",
-                "sti",
-                "jmp {rip}",
-                rsp = in(reg) rsp,
-                rip = in(reg) rip,
-                options(noreturn)
-            );
-        },
+#[derive(Clone)]
+struct FdEntry {
+    _name: String,
+    data: Vec<u8>,
+    pos: usize,
+}
 
-        // --- SYS_PRINT (VGA + SERIAL) ---
-        1 => { 
-            let ptr = arg1 as *const u8;
-            let len = arg2 as usize;
-            
-            if len > 0 && len <= 1024 {
-                let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
-                if let Ok(s) = core::str::from_utf8(slice) {
+lazy_static::lazy_static! {
+    static ref FD_TABLE: Mutex<Vec<Option<FdEntry>>> = Mutex::new(Vec::new());
+}
+
+fn user_slice(ptr: u64, len: u64) -> Option<&'static [u8]> {
+    let len = len as usize;
+    if len > 4096 { return None; }
+    let start = ptr as usize;
+    let end = start.checked_add(len)?;
+    let user_end = (USER_STACK_TOP as usize).saturating_add(1);
+    if start < USER_BASE as usize || end > user_end { return None; }
+    Some(unsafe { core::slice::from_raw_parts(ptr as *const u8, len) })
+}
+
+fn user_slice_mut(ptr: u64, len: u64) -> Option<&'static mut [u8]> {
+    let len = len as usize;
+    if len > 4096 { return None; }
+    let start = ptr as usize;
+    let end = start.checked_add(len)?;
+    let user_end = (USER_STACK_TOP as usize).saturating_add(1);
+    if start < USER_BASE as usize || end > user_end { return None; }
+    Some(unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len) })
+}
+
+fn push_fd(entry: FdEntry) -> u64 {
+    let mut t = FD_TABLE.lock();
+    for (i, slot) in t.iter_mut().enumerate() {
+        if slot.is_none() { *slot = Some(entry); return i as u64; }
+    }
+    t.push(Some(entry));
+    (t.len() - 1) as u64
+}
+
+pub fn set_current_uid(uid: u32) { unsafe { CURRENT_UID = uid; } }
+pub fn reset_fds() { FD_TABLE.lock().clear(); }
+
+fn do_exit(_code: u64) -> ! {
+    unsafe {
+        let rsp = KERNEL_RETURN_RSP;
+        let rip = KERNEL_RETURN_RIP;
+        if rsp == 0 || rip == 0 { loop { x86_64::instructions::hlt(); } }
+        core::arch::asm!(
+            "swapgs",
+            "mov rsp, {rsp}",
+            "sti",
+            "jmp {rip}",
+            rsp = in(reg) rsp,
+            rip = in(reg) rip,
+            options(noreturn)
+        );
+    }
+}
+
+fn map_user_range(start: u64, size: u64) -> Result<(), &'static str> {
+    if size == 0 { return Ok(()); }
+    let end = start.checked_add(size - 1).ok_or("Overflow")?;
+    let first = start & !0xFFF;
+    let last = end & !0xFFF;
+    let mut addr = first;
+    loop {
+        unsafe { crate::memory::map_user_page(VirtAddr::new(addr))?; }
+        // zero full page for clean user memory
+        unsafe { core::ptr::write_bytes(addr as *mut u8, 0, 4096); }
+        if addr == last { break; }
+        addr = addr.checked_add(4096).ok_or("Overflow")?;
+    }
+    Ok(())
+}
+
+/// Charge un binaire flat en mémoire user et l'exécute en Ring 3.
+pub fn exec_flat_binary(bytes: &[u8], uid: u32) -> Result<(), &'static str> {
+    if bytes.is_empty() { return Err("Empty binary"); }
+    if bytes.len() > USER_MAX_BYTES { return Err("Binary too large"); }
+
+    map_user_range(USER_CODE_BASE, bytes.len() as u64)?;
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), USER_CODE_BASE as *mut u8, bytes.len()); }
+
+    for i in 0..USER_STACK_PAGES {
+        let addr = VirtAddr::new(USER_STACK_TOP - (i + 1) * 4096);
+        unsafe { crate::memory::map_user_page(addr)?; }
+        unsafe { core::ptr::write_bytes(addr.as_mut_ptr::<u8>(), 0, 4096); }
+    }
+
+    reset_fds();
+    set_current_uid(uid);
+    unsafe { jump_to_user(USER_CODE_BASE, USER_STACK_TOP - 8); }
+    Ok(())
+}
+
+fn rd_u16(b: &[u8], o: usize) -> Option<u16> { Some(u16::from_le_bytes(b.get(o..o+2)?.try_into().ok()?)) }
+fn rd_u32(b: &[u8], o: usize) -> Option<u32> { Some(u32::from_le_bytes(b.get(o..o+4)?.try_into().ok()?)) }
+fn rd_u64(b: &[u8], o: usize) -> Option<u64> { Some(u64::from_le_bytes(b.get(o..o+8)?.try_into().ok()?)) }
+
+/// Charge un ELF64 little-endian x86_64 depuis le FS et l'exécute en Ring 3.
+pub fn exec_elf_binary(bytes: &[u8], uid: u32) -> Result<(), &'static str> {
+    if bytes.len() < 64 { return Err("ELF too small"); }
+    if &bytes[0..4] != b"\x7FELF" { return Err("Not an ELF"); }
+    if bytes[4] != 2 || bytes[5] != 1 { return Err("Not ELF64 LE"); }
+    if rd_u16(bytes, 16) != Some(2) { return Err("Not executable ELF"); }
+    if rd_u16(bytes, 18) != Some(0x3E) { return Err("Not x86_64 ELF"); }
+
+    let entry = rd_u64(bytes, 24).ok_or("Bad ELF")?;
+    let phoff = rd_u64(bytes, 32).ok_or("Bad ELF")? as usize;
+    let phentsize = rd_u16(bytes, 54).ok_or("Bad ELF")? as usize;
+    let phnum = rd_u16(bytes, 56).ok_or("Bad ELF")? as usize;
+    if phentsize < 56 || phnum == 0 { return Err("Bad ELF phdr"); }
+
+    let mut loaded = false;
+    for i in 0..phnum {
+        let off = phoff.checked_add(i.checked_mul(phentsize).ok_or("Overflow")?).ok_or("Overflow")?;
+        let p_type = rd_u32(bytes, off).ok_or("Bad phdr")?;
+        if p_type != 1 { continue; } // PT_LOAD
+        let p_offset = rd_u64(bytes, off + 8).ok_or("Bad phdr")? as usize;
+        let p_vaddr = rd_u64(bytes, off + 16).ok_or("Bad phdr")?;
+        let p_filesz = rd_u64(bytes, off + 32).ok_or("Bad phdr")? as usize;
+        let p_memsz = rd_u64(bytes, off + 40).ok_or("Bad phdr")? as usize;
+        if p_memsz == 0 { continue; }
+        if p_filesz > p_memsz { return Err("Bad segment sizes"); }
+        if p_vaddr < USER_BASE || p_vaddr.checked_add(p_memsz as u64).ok_or("Overflow")? > USER_DATA_BASE {
+            return Err("Segment outside user range");
+        }
+        let src_end = p_offset.checked_add(p_filesz).ok_or("Overflow")?;
+        if src_end > bytes.len() { return Err("Segment out of file"); }
+
+        map_user_range(p_vaddr, p_memsz as u64)?;
+        unsafe {
+            core::ptr::copy_nonoverlapping(bytes.as_ptr().add(p_offset), p_vaddr as *mut u8, p_filesz);
+            if p_memsz > p_filesz {
+                core::ptr::write_bytes((p_vaddr as *mut u8).add(p_filesz), 0, p_memsz - p_filesz);
+            }
+        }
+        loaded = true;
+    }
+
+    if !loaded { return Err("No PT_LOAD segment"); }
+    if entry < USER_BASE || entry >= USER_DATA_BASE { return Err("Bad entrypoint"); }
+
+    for i in 0..USER_STACK_PAGES {
+        let addr = VirtAddr::new(USER_STACK_TOP - (i + 1) * 4096);
+        unsafe { crate::memory::map_user_page(addr)?; }
+        unsafe { core::ptr::write_bytes(addr.as_mut_ptr::<u8>(), 0, 4096); }
+    }
+
+    reset_fds();
+    set_current_uid(uid);
+    unsafe { jump_to_user(entry, USER_STACK_TOP - 8); }
+    Ok(())
+}
+
+pub fn exec_from_path(path: &str, uid: u32) -> Result<(), &'static str> {
+    let bytes = crate::fs::FS.lock().read_file_bytes(path, uid)?;
+    if bytes.starts_with(b"\x7FELF") {
+        exec_elf_binary(&bytes, uid)
+    } else {
+        exec_flat_binary(&bytes, uid)
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn syscall_handler(syscall_id: u64, arg1: u64, arg2: u64, arg3: u64) -> u64 {
+    match syscall_id {
+        // SYS_EXIT(code)
+        0 => do_exit(arg1),
+
+        // SYS_WRITE(fd, ptr, len)  (fd 1/2 => console). Also legacy: (ptr,len).
+        1 => {
+            let (ptr, len) = if arg1 == 1 || arg1 == 2 { (arg2, arg3) } else { (arg1, arg2) };
+            if let Some(bytes) = user_slice(ptr, len) {
+                if let Ok(s) = core::str::from_utf8(bytes) {
                     use crate::vga_buffer::WRITER;
-                    let mut writer = WRITER.lock();
-                    writer.write_string(s);
-                    writer.write_string("\n"); 
+                    WRITER.lock().write_string(s);
+                } else {
+                    use crate::vga_buffer::WRITER;
+                    let mut w = WRITER.lock();
+                    for &b in bytes { w.write_byte(if (0x20..=0x7e).contains(&b) || b == b'\n' { b } else { b'.' }); }
                 }
             }
             0
-        },
+        }
 
-        _ => 0,
+        // SYS_READ(fd, ptr, len) -> n
+        2 => {
+            let fd = arg1 as usize;
+            let Some(buf) = user_slice_mut(arg2, arg3) else { return u64::MAX; };
+            let mut t = FD_TABLE.lock();
+            let Some(slot) = t.get_mut(fd).and_then(|s| s.as_mut()) else { return u64::MAX; };
+            let remaining = slot.data.len().saturating_sub(slot.pos);
+            let n = core::cmp::min(remaining, buf.len());
+            buf[..n].copy_from_slice(&slot.data[slot.pos..slot.pos + n]);
+            slot.pos += n;
+            n as u64
+        }
+
+        // SYS_OPEN(path_ptr, path_len) -> fd
+        3 => {
+            let Some(bytes) = user_slice(arg1, arg2) else { return u64::MAX; };
+            let Ok(path) = core::str::from_utf8(bytes) else { return u64::MAX; };
+            let uid = unsafe { CURRENT_UID };
+            match crate::fs::FS.lock().read_file(path, uid) {
+                Ok(content) => push_fd(FdEntry { _name: String::from(path), data: content.into_bytes(), pos: 0 }),
+                Err(_) => u64::MAX,
+            }
+        }
+
+        // SYS_CLOSE(fd)
+        4 => {
+            let fd = arg1 as usize;
+            let mut t = FD_TABLE.lock();
+            if let Some(slot) = t.get_mut(fd) { *slot = None; 0 } else { u64::MAX }
+        }
+
+        _ => u64::MAX,
     }
 }
 

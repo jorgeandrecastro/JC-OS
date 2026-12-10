@@ -328,77 +328,70 @@ pub async fn interpret_command(command: &str) {
             }
         },
         "run" => {
-            let is_admin = {
+            let (is_admin, uid) = {
                 let auth = crate::auth::AUTH.lock();
-                auth.current_user.as_ref()
-                    .map(|u| u.role == crate::auth::Role::Admin)
-                    .unwrap_or(false)
+                let is_admin = auth.current_user.as_ref().map(|u| u.role == crate::auth::Role::Admin).unwrap_or(false);
+                (is_admin, auth.get_current_uid())
             };
 
             if !is_admin {
                 println!("[PERMISSION DENIED] Admin only.");
             } else {
-        // 1. Récupération de l'offset mémoire (sauvegardé lors de l'init_global)
-        let phys_offset = *crate::memory::PHYS_MEM_OFFSET.lock();
-        
-        if let Some(offset) = phys_offset {
-            println!("--- Preparing Ring 3 (Hierarchical Access) ---");
-
-            // Localisation du code et de la structure de pile alignée
-            let code_addr = VirtAddr::new(crate::user::user_test_program as *const () as u64);
-            let stack_start = VirtAddr::from_ptr(unsafe { &raw const crate::USER_STACK.data });
-
-            println!("[DEBUG] Code address: {:#x}", code_addr);
-            println!("[DEBUG] Stack start:  {:#x}", stack_start);
-
-            let mut all_pages_ok = true;
-            unsafe {
-                // 2. On déverrouille le chemin P4 -> P1 pour l'adresse du code
-                // Déverrouiller 10 pages autour du code pour inclure .text et .rodata
-                // sys_print/sys_exit et .rodata peuvent se trouver avant le point d'entrée
-                let first_page = (code_addr.as_u64() / 4096).saturating_sub(32) * 4096;
-                for i in 0..64u64 {
-                    let page_addr = first_page + (i * 4096u64);
-                    if !crate::memory::force_user_access(offset, VirtAddr::new(page_addr)) {
-                        println!("[WARN] Could not unlock code page {}", i);
-                        // Don't fail completely, some pages might be unmapped
+                let arg = args.trim();
+                if arg.is_empty() {
+                    // Built-in Ring 3 test program (in-kernel)
+                    let phys_offset = *crate::memory::PHYS_MEM_OFFSET.lock();
+                    if let Some(offset) = phys_offset {
+                        println!("--- Preparing Ring 3 (builtin test) ---");
+                        let code_addr = VirtAddr::new(crate::user::user_test_program as *const () as u64);
+                        let stack_start = VirtAddr::from_ptr(unsafe { &raw const crate::USER_STACK.data });
+                        let mut all_pages_ok = true;
+                        unsafe {
+                            let first_page = (code_addr.as_u64() / 4096).saturating_sub(32) * 4096;
+                            for i in 0..64u64 {
+                                let _ = crate::memory::force_user_access(offset, VirtAddr::new(first_page + (i * 4096u64)));
+                            }
+                            for i in 0..5u64 {
+                                let page_addr = stack_start + (i * 4096u64);
+                                if !crate::memory::force_user_access(offset, page_addr) { all_pages_ok = false; break; }
+                            }
+                        }
+                        if all_pages_ok {
+                            println!("--- Jumping to Ring 3 ---");
+                            let stack_top = stack_start.as_u64() + 16384;
+                            unsafe { crate::syscalls::jump_to_user(code_addr.as_u64(), stack_top); }
+                        } else {
+                            println!("[ERROR] Failed to unlock stack pages");
+                        }
+                    } else {
+                        println!("[ERROR] Physical Memory Offset unknown! Check memory.rs.");
                     }
-                }
-                
-                // 3. On déverrouille toute la pile (16 KB = 4 pages)
-                for i in 0..5 {
-                    let page_addr = stack_start + (i * 4096u64);
-                    if !crate::memory::force_user_access(offset, page_addr) {
-                        println!("[ERROR] Could not unlock stack page {}", i);
-                        all_pages_ok = false;
-                        break;
+                } else if arg == "demo" {
+                    // Embedded flat userland demo (base 0x40000000): write + exit
+                    static DEMO: &[u8] = &[
+                        0xB8,0x01,0x00,0x00,0x00,       // mov eax,1 (SYS_WRITE)
+                        0xBF,0x01,0x00,0x00,0x00,       // mov edi,1 (fd=stdout)
+                        0x48,0x8D,0x35,0x0D,0x00,0x00,0x00, // lea rsi,[rip+0x0d] -> msg
+                        0xBA,0x1A,0x00,0x00,0x00,       // mov edx,26
+                        0x0F,0x05,                      // syscall
+                        0x31,0xFF,                      // xor edi,edi (code=0)
+                        0x31,0xC0,                      // xor eax,eax (SYS_EXIT)
+                        0x0F,0x05,                      // syscall
+                        b'H',b'e',b'l',b'l',b'o',b' ',b'f',b'r',b'o',b'm',b' ',b'f',b'l',b'a',b't',b' ',b'u',b's',b'e',b'r',b'l',b'a',b'n',b'd',b'!',b'\n',
+                    ];
+                    match crate::syscalls::exec_flat_binary(DEMO, uid) {
+                        Ok(()) => {}
+                        Err(e) => println!("[RUN ERROR] {}", e),
+                    }
+                } else {
+                    // Execute binary from FS (flat or ELF64)
+                    match crate::syscalls::exec_from_path(arg, uid) {
+                        Ok(()) => {}
+                        Err(e) => println!("[RUN ERROR] {}", e),
                     }
                 }
             }
-
-            if all_pages_ok {
-                println!("--- Jumping to Ring 3 ---");
-                println!("[DEBUG] Function pointer: {:#x}", code_addr);
-                println!("[DEBUG] Stack pointer: {:#x}", stack_start.as_u64() + 16384);
-                
-                // Calcul du sommet de la pile (rappel : la pile descend vers le bas)
-                let stack_top = stack_start.as_u64() + 16384;
-                
-                crate::serial_println!("[SHELL] About to jump into user mode at {:#x}", code_addr);
-                
-                unsafe { 
-                    // Appel de la fonction de saut avec les sélecteurs GDT
-                    // User Code = 27 (0x1B), User Data = 35 (0x23)
-                    crate::syscalls::jump_to_user(code_addr.as_u64(), stack_top); 
-                }
-            } else {
-                println!("[ERROR] Failed to unlock all required stack pages");
-            }
-        } else {
-            println!("[ERROR] Physical Memory Offset unknown! Check memory.rs.");
-        }
-    }
-},
+        },
         "whoami" => println!("{}", crate::auth::AUTH.lock().get_current_username()),
         "clear" => vga_buffer::clear_screen(),
         "stats" => {

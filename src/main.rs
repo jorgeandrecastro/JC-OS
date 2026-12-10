@@ -62,6 +62,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         
         allocator::init_heap(mapper, &mut frame_allocator)
             .expect("Heap Initialization Failed");
+        *memory::FRAME_ALLOCATOR.lock() = Some(frame_allocator);
     }
 
     // Make GS_BASE (KERNEL_DATA) accessible from user mode for syscalls
