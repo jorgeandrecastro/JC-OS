@@ -51,6 +51,15 @@ impl RamFileSystem {
         }
     }
 
+    fn perm_bits(inode: &Inode, uid: u32) -> u16 {
+        if uid == 0 { 0o7 }
+        else if inode.uid == uid { (inode.permissions >> 6) & 0o7 }
+        else { inode.permissions & 0o7 }
+    }
+    fn can_read(inode: &Inode, uid: u32) -> bool { Self::perm_bits(inode, uid) & 0o4 != 0 }
+    fn can_write(inode: &Inode, uid: u32) -> bool { Self::perm_bits(inode, uid) & 0o2 != 0 }
+    fn can_exec(inode: &Inode, uid: u32) -> bool { Self::perm_bits(inode, uid) & 0o1 != 0 }
+
     fn get_current_dir(&self) -> &Directory {
         let mut curr = &self.root;
         for segment in &self.cwd {
@@ -76,9 +85,12 @@ impl RamFileSystem {
         curr
     }
 
-    pub fn look(&self) -> Vec<(String, NodeType)> {
+    pub fn look(&self, uid: u32) -> Result<Vec<(String, NodeType)>, &'static str> {
         let current_dir = self.get_current_dir();
-        current_dir.entries.iter()
+        if !Self::can_read(&current_dir.inode, uid) {
+            return Err("Permission denied");
+        }
+        Ok(current_dir.entries.iter()
             .map(|(name, node)| {
                 let t = match node {
                     FsNode::File(_) => NodeType::File,
@@ -86,38 +98,71 @@ impl RamFileSystem {
                 };
                 (name.clone(), t)
             })
-            .collect()
+            .collect())
     }
 
-    pub fn write_file(&mut self, name: &str, content: &str, uid: u32) -> Result<(), &str> {
+    pub fn write_file(&mut self, name: &str, content: &str, uid: u32) -> Result<(), &'static str> {
         let current_dir = self.get_current_dir_mut();
-        let data = Vec::from(content.as_bytes());
-        
-        let file_node = FsNode::File(File {
-            inode: Inode { uid, permissions: 0o644, node_type: NodeType::File },
-            data,
+        let existing = current_dir.entries.get(name).map(|n| match n {
+            FsNode::File(f) => Ok((f.inode.uid, f.inode.permissions)),
+            FsNode::Directory(_) => Err("Is a directory"),
         });
 
-        current_dir.entries.insert(name.to_string(), file_node);
+        let (owner, perms) = match existing {
+            Some(Ok(v)) => v,
+            Some(Err(e)) => return Err(e),
+            None => {
+                if !Self::can_write(&current_dir.inode, uid) { return Err("Permission denied"); }
+                let data = Vec::from(content.as_bytes());
+                current_dir.entries.insert(name.to_string(), FsNode::File(File {
+                    inode: Inode { uid, permissions: 0o644, node_type: NodeType::File },
+                    data,
+                }));
+                return Ok(());
+            }
+        };
+
+        let target = Inode { uid: owner, permissions: perms, node_type: NodeType::File };
+        if !Self::can_write(&target, uid) { return Err("Permission denied"); }
+        let data = Vec::from(content.as_bytes());
+        current_dir.entries.insert(name.to_string(), FsNode::File(File {
+            inode: Inode { uid: owner, permissions: perms, node_type: NodeType::File },
+            data,
+        }));
         Ok(())
     }
 
-    pub fn read_file(&self, name: &str) -> Option<String> {
+    pub fn read_file(&self, name: &str, uid: u32) -> Result<String, &'static str> {
         let current_dir = self.get_current_dir();
-        if let Some(FsNode::File(f)) = current_dir.entries.get(name) {
-            Some(String::from_utf8_lossy(&f.data).into_owned())
-        } else {
-            None
+        if !Self::can_exec(&current_dir.inode, uid) {
+            return Err("Permission denied");
+        }
+        match current_dir.entries.get(name) {
+            Some(FsNode::File(f)) => {
+                if !Self::can_read(&f.inode, uid) { return Err("Permission denied"); }
+                Ok(String::from_utf8_lossy(&f.data).into_owned())
+            }
+            Some(FsNode::Directory(_)) => Err("Is a directory"),
+            None => Err("File not found"),
         }
     }
 
-    pub fn remove_file(&mut self, name: &str) -> bool {
+    pub fn remove_file(&mut self, name: &str, uid: u32) -> Result<(), &'static str> {
         let current_dir = self.get_current_dir_mut();
-        current_dir.entries.remove(name).is_some()
+        if !Self::can_write(&current_dir.inode, uid) {
+            return Err("Permission denied");
+        }
+        match current_dir.entries.get(name) {
+            Some(_) => { current_dir.entries.remove(name); Ok(()) }
+            None => Err("File not found"),
+        }
     }
 
-    pub fn room(&mut self, name: &str, uid: u32) -> Result<(), &str> {
+    pub fn room(&mut self, name: &str, uid: u32) -> Result<(), &'static str> {
         let current_dir = self.get_current_dir_mut();
+        if !Self::can_write(&current_dir.inode, uid) {
+            return Err("Permission denied");
+        }
         if current_dir.entries.contains_key(name) {
             return Err("The name already exists");
         }
@@ -129,18 +174,25 @@ impl RamFileSystem {
         Ok(())
     }
 
-    pub fn open(&mut self, path: &str) -> Result<(), &str> {
+    pub fn open(&mut self, path: &str, uid: u32) -> Result<(), &'static str> {
         match path {
             "/" => { self.cwd.clear(); Ok(()) },
             ".." => { self.cwd.pop(); Ok(()) },
             _ => {
-                let current_dir = self.get_current_dir();
-                if let Some(FsNode::Directory(_)) = current_dir.entries.get(path) {
-                    self.cwd.push(path.to_string());
-                    Ok(())
-                } else {
-                    Err(" Not a directory or does not exist")
-                }
+                let can_enter = {
+                    let current_dir = self.get_current_dir();
+                    match current_dir.entries.get(path) {
+                        Some(FsNode::Directory(d)) => {
+                            if !Self::can_exec(&d.inode, uid) { Err("Permission denied") }
+                            else { Ok(()) }
+                        }
+                        Some(_) => Err("Not a directory"),
+                        None => Err("Not a directory or does not exist"),
+                    }
+                };
+                can_enter?;
+                self.cwd.push(path.to_string());
+                Ok(())
             }
         }
     }

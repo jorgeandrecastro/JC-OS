@@ -145,7 +145,15 @@ pub async fn interpret_command(command: &str) {
                     writer.update_cursor();
                 }
 
-                let mut content = crate::fs::FS.lock().read_file(file_name).unwrap_or_else(|| String::new());
+                let mut content = match crate::fs::FS.lock().read_file(file_name, current_uid) {
+                    Ok(c) => c,
+                    Err("File not found") => String::new(),
+                    Err(e) => {
+                        crate::vga_buffer::WRITER.lock().restore_screen(&old_state);
+                        println!("Error: {}", e);
+                        return;
+                    }
+                };
                 print!("{}", content);
 
                 loop {
@@ -158,7 +166,10 @@ pub async fn interpret_command(command: &str) {
                             pc_keyboard::DecodedKey::Unicode('\u{0013}') => { // Ctrl+S
                                 let uid = crate::auth::AUTH.lock().get_current_uid();
                                 let mut fs = crate::fs::FS.lock();
-                                let _ = fs.write_file(file_name, &content, uid);
+                                match fs.write_file(file_name, &content, uid) {
+                                    Ok(_) => {}
+                                    Err(e) => { println!("\n[ERROR] {}", e); }
+                                }
                             }
                             pc_keyboard::DecodedKey::Unicode('\u{08}') | pc_keyboard::DecodedKey::Unicode('\u{7f}') => {
                                 if !content.is_empty() {
@@ -201,7 +212,7 @@ pub async fn interpret_command(command: &str) {
                             let mut fs = crate::fs::FS.lock();
                             let _ = fs.room("home", 0); 
                             let old_cwd = fs.cwd.clone();
-                            if fs.open("/home").is_ok() {
+                            if fs.open("/home", 0).is_ok() {
                                 let _ = fs.room(new_username, new_uid);
                             }
                             fs.cwd = old_cwd;
@@ -225,23 +236,24 @@ pub async fn interpret_command(command: &str) {
 
         "ls" | "look" => {
             let fs = crate::fs::FS.lock();
-            let entries = fs.look();
-            if entries.is_empty() {
-                println!("Empty directory.");
-            } else {
-                for (name, node_type) in entries {
-                    match node_type {
-                        NodeType::Directory => println!("{}/", name),
-                        NodeType::File => println!("{}", name),
+            match fs.look(current_uid) {
+                Ok(entries) if entries.is_empty() => println!("Empty directory."),
+                Ok(entries) => {
+                    for (name, node_type) in entries {
+                        match node_type {
+                            NodeType::Directory => println!("{}/", name),
+                            NodeType::File => println!("{}", name),
+                        }
                     }
                 }
+                Err(e) => println!("Error: {}", e),
             }
         },
 
         "cd" | "open" => {
             if args.is_empty() {
                 println!("Usage: cd <directory>");
-            } else if let Err(e) = crate::fs::FS.lock().open(args) {
+            } else if let Err(e) = crate::fs::FS.lock().open(args, current_uid) {
                 println!("Error: {}", e);
             }
         },
@@ -301,20 +313,18 @@ pub async fn interpret_command(command: &str) {
                 println!("Usage: rm <filename>");
             } else {
                 let mut fs = crate::fs::FS.lock();
-                if fs.remove_file(filename) {
-                    println!("File '{}' removed.", filename);
-                } else {
-                    println!("Error: Could not find '{}'.", filename);
+                match fs.remove_file(filename, current_uid) {
+                    Ok(()) => println!("File '{}' removed.", filename),
+                    Err(e) => println!("Error: {}", e),
                 }
             }
         },
 
         "cat" | "read" => {
             let filename = args.trim();
-            if let Some(content) = crate::fs::FS.lock().read_file(filename) {
-                println!("{}", content);
-            } else {
-                println!("Error: File '{}' not found.", filename);
+            match crate::fs::FS.lock().read_file(filename, current_uid) {
+                Ok(content) => println!("{}", content),
+                Err(e) => println!("Error: {}", e),
             }
         },
         "run" => {
